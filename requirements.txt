@@ -5,3 +5,4 @@ sounddevice>=0.4
 numpy>=1.24
 pywin32>=306
 ddgs>=9.0
+markdown>=3.5

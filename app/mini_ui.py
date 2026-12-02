@@ -13,7 +13,8 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QPoint, QRect, Qt, Signal
-from PySide6.QtGui import QFontMetrics, QGuiApplication
+from PySide6.QtGui import QColor, QFontMetrics, QGuiApplication
+from . import style
 from PySide6.QtWidgets import (
     QFrame,
     QGraphicsDropShadowEffect,
@@ -24,16 +25,6 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-
-STYLE = """
-QFrame#miniFrame { background: #f7f7f8; border: 1px solid #d1d5db; border-radius: 12px; }
-QWidget#miniHeader { background: #20232a; border-bottom-left-radius: 12px; border-bottom-right-radius: 12px; }
-QWidget#miniHeader[collapsed="true"] { border-top-left-radius: 12px; border-top-right-radius: 12px; }
-QLabel#miniTitle { color: white; font-weight: bold; }
-QLabel#miniPreview { color: #cbd5e1; }
-QPushButton#miniBtn { color: #e5e7eb; background: transparent; border: none; font-size: 14px; padding: 2px 6px; border-radius: 6px; }
-QPushButton#miniBtn:hover { background: #3a3f4b; }
-"""
 
 HEADER_H = 36
 MARGIN = 8  # 그림자 자리
@@ -48,9 +39,10 @@ class MiniWindow(QWidget):
         super().__init__(None, Qt.Window | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setWindowTitle("로컬 AI 비서")
-        self.setStyleSheet(STYLE)
+        self.apply_theme()
         self.setMinimumWidth(300)
         self.collapsed = False
+        self.display_name = "로컬 AI 비서"
         self._expanded_h = 300
         self._drag: QPoint | None = None
         self._closing = False
@@ -59,7 +51,8 @@ class MiniWindow(QWidget):
         outer.setContentsMargins(MARGIN, MARGIN, MARGIN, MARGIN)
         self.frame = QFrame(objectName="miniFrame")
         shadow = QGraphicsDropShadowEffect(blurRadius=18, xOffset=0, yOffset=2)
-        shadow.setColor(Qt.gray)
+        shadow.setColor(QColor(style.P["shadow"]))
+        self._shadow = shadow
         self.frame.setGraphicsEffect(shadow)
         outer.addWidget(self.frame)
         v = QVBoxLayout(self.frame)
@@ -72,15 +65,15 @@ class MiniWindow(QWidget):
         self.header.setCursor(Qt.SizeAllCursor)
         h = QHBoxLayout(self.header)
         h.setContentsMargins(12, 0, 6, 0)
-        self.title = QLabel("🤖 로컬 AI 비서", objectName="miniTitle")
+        self.title = QLabel("로컬 AI 비서", objectName="miniTitle")
         self.preview = QLabel(objectName="miniPreview")
         self.preview.hide()
         h.addWidget(self.title)
         h.addWidget(self.preview, 1)
         h.addStretch(0)
-        h.addWidget(self._btn("⤢", "전체 창으로 (Ctrl+Shift+M)", self.restore_requested.emit))
-        h.addWidget(self._btn("✕", "앱 닫기", self.close_requested.emit))
-        self.fold_btn = self._btn("▼", "대화 접기", self.toggle_collapsed)
+        h.addWidget(self._btn("full", "전체 창으로 (Ctrl+Shift+M)", self.restore_requested.emit))
+        h.addWidget(self._btn("close", "앱 닫기", self.close_requested.emit))
+        self.fold_btn = self._btn("down", "대화 접기", self.toggle_collapsed)
         h.addWidget(self.fold_btn)
 
         # 몸통(위): 전체 창에서 옮겨 온 대화 화면이 들어갈 자리
@@ -102,8 +95,9 @@ class MiniWindow(QWidget):
         v.addWidget(self.body, 1)
         v.addWidget(self.header)  # 막대는 맨 아래
 
-    def _btn(self, text: str, tip: str, slot) -> QPushButton:
-        b = QPushButton(text, objectName="miniBtn")
+    def _btn(self, icon: str, tip: str, slot) -> QPushButton:
+        b = QPushButton(objectName="miniBtn")
+        style.set_icon(b, icon, "#e5e7eb", 13)
         b.setToolTip(tip)
         b.setCursor(Qt.PointingHandCursor)
         b.clicked.connect(slot)
@@ -129,7 +123,7 @@ class MiniWindow(QWidget):
             self._expanded_h = self.height()
         self.collapsed = collapsed
         self.body.setVisible(not collapsed)
-        self.fold_btn.setText("▲" if collapsed else "▼")
+        style.set_icon(self.fold_btn, "up" if collapsed else "down", "#e5e7eb", 13)
         self.fold_btn.setToolTip("대화 펼치기" if collapsed else "대화 접기")
         self.header.setProperty("collapsed", collapsed)
         self.header.style().unpolish(self.header)
@@ -151,13 +145,25 @@ class MiniWindow(QWidget):
         text = " ".join(text.split())
         if not text or not self.collapsed:
             self.preview.hide()
-            self.title.setText("🤖 로컬 AI 비서")
+            self.title.setText(self.display_name)
             return
-        self.title.setText("🤖")
+        self.title.setText("")
         fm = QFontMetrics(self.preview.font())
         self.preview.setText(fm.elidedText(text, Qt.ElideRight, max(80, self.width() - 140)))
         self.preview.setToolTip(text)
         self.preview.show()
+
+    def apply_theme(self):
+        self.setStyleSheet(style.mini_qss())
+        if hasattr(self, "_shadow"):
+            self._shadow.setColor(QColor(style.P["shadow"]))
+
+    def set_name(self, name: str):
+        """비서 애칭을 막대와 창 제목에 반영."""
+        self.display_name = name
+        self.setWindowTitle(name)
+        if not self.preview.isVisible():
+            self.title.setText(name)
 
     # ---- 위치 ----
     def place_default(self):

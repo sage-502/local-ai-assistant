@@ -10,6 +10,7 @@ from app.ui import MainWindow
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName("로컬 AI 비서")
+    app.setStyle("Fusion")  # 테마 색(특히 어두운 모드)이 설정창 같은 기본 위젯에도 고르게 들도록
     app.setFont(QFont("Malgun Gothic", 10))
     win = MainWindow(Storage())
     if win.settings.get("ui_mode") == "mini":

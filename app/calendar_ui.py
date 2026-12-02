@@ -38,23 +38,8 @@ from PySide6.QtWidgets import (
 )
 
 from . import calendar_store as cal
+from . import style
 from .clock import WEEKDAYS
-
-STYLE = """
-QDialog { background: #f7f7f8; }
-QFrame#panel { background: white; border: 1px solid #e5e7eb; border-radius: 10px; }
-QLabel#panelTitle { font-size: 15px; font-weight: bold; color: #111827; }
-QLabel#panelSub { color: #6b7280; font-size: 12px; }
-QListWidget { border: none; font-size: 13px; }
-QListWidget::item { padding: 6px 4px; border-bottom: 1px solid #f3f4f6; }
-QListWidget::item:selected { background: #eff6ff; color: #111827; }
-QLineEdit, QTimeEdit { border: 1px solid #d1d5db; border-radius: 6px; padding: 4px 6px; background: white; }
-QPushButton#addBtn { background: #2563eb; color: white; border: none; border-radius: 6px; padding: 5px 12px; font-weight: bold; }
-QPushButton#addBtn:hover { background: #1d4ed8; }
-QPushButton#navBtn { border: 1px solid #d1d5db; border-radius: 6px; padding: 4px 10px; background: white; }
-QPushButton#navBtn:hover { background: #f3f4f6; }
-"""
-
 
 def _qdate(s: str) -> QDate:
     return QDate.fromString(s, "yyyy-MM-dd")
@@ -78,17 +63,21 @@ class MonthView(QCalendarWidget):
         self.setFirstDayOfWeek(Qt.Sunday)
         self.setNavigationBarVisible(False)  # 위쪽에 직접 만든 이동 막대를 쓴다
         self.setMinimumSize(560, 460)
-        # 토·일 머리글 색
-        for day, color in ((Qt.Saturday, "#2563eb"), (Qt.Sunday, "#dc2626")):
-            fmt = self.weekdayTextFormat(day)
-            fmt.setForeground(QBrush(QColor(color)))
-            self.setWeekdayTextFormat(day, fmt)
+        self.apply_weekday_colors()
         self._view = self.findChild(QTableView)
         if self._view:
             vh = self._view.verticalHeader()
             vh.setMinimumSectionSize(20)
             vh.setSectionResizeMode(QHeaderView.Fixed)
             self._view.viewport().installEventFilter(self)
+
+    def apply_weekday_colors(self):
+        """요일 머리글 색 (토 파랑, 일 빨강, 나머지 글자색)."""
+        P = style.P
+        for day in (Qt.Monday, Qt.Tuesday, Qt.Wednesday, Qt.Thursday, Qt.Friday, Qt.Saturday, Qt.Sunday):
+            fmt = self.weekdayTextFormat(day)
+            fmt.setForeground(QBrush(QColor(P["blue"] if day == Qt.Saturday else P["red"] if day == Qt.Sunday else P["muted"])))
+            self.setWeekdayTextFormat(day, fmt)
 
     def eventFilter(self, obj, e):
         # 안쪽 표가 실제로 크기를 바꿀 때마다 줄 높이를 다시 맞춘다
@@ -121,23 +110,24 @@ class MonthView(QCalendarWidget):
         selected = d == self.selectedDate()
 
         # 배경과 칸 테두리
-        p.fillRect(rect, QColor("#eff6ff" if selected else ("#ffffff" if in_month else "#f9fafb")))
-        p.setPen(QPen(QColor("#e5e7eb")))
+        P = style.P
+        p.fillRect(rect, QColor(P["accent_soft"] if selected else (P["surface"] if in_month else P["other_month"])))
+        p.setPen(QPen(QColor(P["border"])))
         p.drawRect(rect.adjusted(0, 0, -1, -1))
         if selected:
-            p.setPen(QPen(QColor("#2563eb"), 2))
+            p.setPen(QPen(QColor(P["accent"]), 2))
             p.drawRect(rect.adjusted(1, 1, -2, -2))
 
         # 날짜 숫자 (오늘은 빨간 동그라미)
         num_font = QFont(self.font())
-        num_font.setPointSizeF(9.5)
+        num_font.setPixelSize(style.T.size - 1)
         num_font.setBold(d == today)
         p.setFont(num_font)
         nfm = QFontMetrics(num_font)
         num_h = nfm.height()
         num_rect = QRect(rect.left() + 4, rect.top() + 3, nfm.horizontalAdvance("00") + 8, num_h)
         if d == today:
-            p.setBrush(QColor("#dc2626"))
+            p.setBrush(QColor(P["red"]))
             p.setPen(Qt.NoPen)
             side = num_h + 2
             p.drawEllipse(QRect(num_rect.left() - 1, num_rect.top() - 1, side, side))
@@ -145,25 +135,25 @@ class MonthView(QCalendarWidget):
             p.drawText(QRect(num_rect.left() - 1, num_rect.top() - 1, side, side), Qt.AlignCenter, str(d.day()))
         else:
             if not in_month:
-                color = "#c0c4cc"
+                color = P["faint"]
             elif d.dayOfWeek() == 7:
-                color = "#dc2626"
+                color = P["red"]
             elif d.dayOfWeek() == 6:
-                color = "#2563eb"
+                color = P["blue"]
             else:
-                color = "#111827"
+                color = P["text"]
             p.setPen(QColor(color))
             p.drawText(num_rect, Qt.AlignLeft | Qt.AlignVCenter, str(d.day()))
 
         small = QFont(self.font())
-        small.setPointSizeF(7.5)
+        small.setPixelSize(max(9, style.T.size - 4))
         p.setFont(small)
         fm = QFontMetrics(small)
 
         # 할 일 진행 (오른쪽 위)
         if iso in self.todo_counts:
             done, total = self.todo_counts[iso]
-            color = QColor("#16a34a" if done == total else "#9ca3af")
+            color = QColor(P["ok"] if done == total else P["faint"])
             label = f"{done}/{total}"
             tw = fm.horizontalAdvance(label)
             right = rect.right() - 5
@@ -186,8 +176,8 @@ class MonthView(QCalendarWidget):
             text = f"+{len(events) - i}개 더" if last_line else (f"{e['time']} " if e.get("time") else "") + e["title"]
             box = QRect(rect.left() + 3, y, rect.width() - 6, line_h - 1)
             if not last_line:
-                p.fillRect(box, QColor("#dbeafe" if in_month else "#f1f5f9"))
-            p.setPen(QColor("#1e3a8a" if in_month else "#94a3b8") if not last_line else QColor("#6b7280"))
+                p.fillRect(box, QColor(P["event_bg"] if in_month else P["hover"]))
+            p.setPen(QColor(P["event_text"] if in_month else P["faint"]) if not last_line else QColor(P["muted"]))
             p.drawText(box.adjusted(3, 0, -2, 0), Qt.AlignLeft | Qt.AlignVCenter,
                        fm.elidedText(text, Qt.ElideRight, box.width() - 5))
             y += line_h
@@ -261,7 +251,7 @@ class CalendarDialog(QDialog):
         super().__init__(parent)
         self.store = cal.CalendarStore(db_path)
         self.setWindowTitle("📅 캘린더")
-        self.setStyleSheet(STYLE)
+        self.setStyleSheet(style.calendar_qss())
         self.resize(1180, 740)
         self.setWindowFlag(Qt.WindowMinMaxButtonsHint, True)
 
@@ -289,8 +279,7 @@ class CalendarDialog(QDialog):
         prev_btn = QPushButton("◀", objectName="navBtn")
         next_btn = QPushButton("▶", objectName="navBtn")
         today_btn = QPushButton("오늘", objectName="navBtn")
-        self.month_label = QLabel(objectName="panelTitle")
-        self.month_label.setStyleSheet("font-size: 18px; font-weight: bold;")
+        self.month_label = QLabel(objectName="monthTitle")
         nav.addWidget(self.month_label)
         nav.addStretch(1)
         nav.addWidget(prev_btn)
@@ -382,7 +371,7 @@ class CalendarDialog(QDialog):
         if not self.event_list.count():
             it = QListWidgetItem("일정이 없어요")
             it.setFlags(Qt.NoItemFlags)
-            it.setForeground(QBrush(QColor("#9ca3af")))
+            it.setForeground(QBrush(QColor(style.P["faint"])))
             self.event_list.addItem(it)
 
     def add_event(self):
@@ -462,12 +451,12 @@ class CalendarDialog(QDialog):
             it.setData(Qt.UserRole + 1, (t["title"], bool(t["done"])))  # 무엇이 바뀌었는지 비교용
             if t["done"]:
                 f = it.font(); f.setStrikeOut(True); it.setFont(f)
-                it.setForeground(QBrush(QColor("#9ca3af")))
+                it.setForeground(QBrush(QColor(style.P["faint"])))
             self.todo_list.addItem(it)
         if not todos:
             it = QListWidgetItem("할 일이 없어요")
             it.setFlags(Qt.NoItemFlags)
-            it.setForeground(QBrush(QColor("#9ca3af")))
+            it.setForeground(QBrush(QColor(style.P["faint"])))
             self.todo_list.addItem(it)
         self.todo_list.blockSignals(False)
 
@@ -529,6 +518,11 @@ class CalendarDialog(QDialog):
         self._reload_events()
         self._reload_todos()
         self.calendar.updateCells()
+
+    def apply_theme(self):
+        self.setStyleSheet(style.calendar_qss())
+        self.calendar.apply_weekday_colors()
+        self.reload()
 
     def reload(self):
         """AI가 캘린더를 바꿨을 때도 불린다."""

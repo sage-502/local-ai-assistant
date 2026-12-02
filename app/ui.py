@@ -6,10 +6,22 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from PySide6.QtCore import QThread, QTimer, Qt, Signal
-from PySide6.QtGui import QAction, QKeyEvent, QKeySequence, QShortcut
+import math
+
+from PySide6.QtCore import QSize, QThread, QTimer, Qt, Signal
+import html
+import re
+
+from PySide6.QtGui import QAction, QColor, QFont, QFontDatabase, QFontMetrics, QKeyEvent, QKeySequence, QShortcut, QTextDocument
+from PySide6.QtWidgets import QGraphicsOpacityEffect
 from PySide6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
     QCheckBox,
+    QColorDialog,
+    QFontComboBox,
+    QRadioButton,
+    QTabWidget,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -35,39 +47,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import agent, clock, files, memory, tts, voice, web
+from . import agent, clock, files, memory, persona, style, tts, voice, web
 from . import calendar_store as cal
 from .calendar_ui import CalendarDialog
 from .mini_ui import MiniWindow
 from .ollama_client import OllamaClient, OllamaError, split_thinking
 from .storage import Storage
-
-STYLE = """
-QMainWindow, QWidget#chatArea { background: #f7f7f8; }
-QWidget#sidebar { background: #20232a; }
-QWidget#sidebar QListWidget { background: transparent; color: #e6e6e6; border: none; font-size: 13px; }
-QWidget#sidebar QListWidget::item { padding: 8px 6px; border-radius: 6px; }
-QWidget#sidebar QListWidget::item:selected { background: #3a3f4b; }
-QWidget#sidebar QPushButton { background: #3a3f4b; color: white; border: none; padding: 8px; border-radius: 6px; }
-QWidget#sidebar QPushButton:hover { background: #4a5060; }
-QFrame#userBubble { background: #dbeafe; border-radius: 12px; }
-QFrame#assistantBubble { background: white; border: 1px solid #e5e7eb; border-radius: 12px; }
-QPlainTextEdit#input { background: white; border: 1px solid #d1d5db; border-radius: 10px; padding: 6px; font-size: 14px; }
-QPushButton#send { background: #2563eb; color: white; border: none; border-radius: 8px; padding: 8px 18px; font-weight: bold; }
-QPushButton#send:disabled { background: #9ca3af; }
-QPushButton#attach { background: white; border: 1px solid #d1d5db; border-radius: 8px; padding: 8px 10px; font-size: 15px; }
-QPushButton#attach:hover { background: #f3f4f6; }
-QPushButton#mic { background: white; border: 1px solid #d1d5db; border-radius: 8px; padding: 8px 10px; font-size: 15px; }
-QPushButton#mic:hover { background: #f3f4f6; }
-QPushButton#mic[recording="true"] { background: #fee2e2; border-color: #ef4444; color: #b91c1c; font-weight: bold; }
-QPushButton#speak { background: transparent; border: none; color: #6b7280; padding: 2px 4px; font-size: 12px; }
-QPushButton#speak:hover { color: #2563eb; }
-QCheckBox#autoTts { color: #374151; }
-QPushButton#chip { background: #eef2ff; color: #3730a3; border: 1px solid #c7d2fe; border-radius: 12px; padding: 4px 10px; }
-QPushButton#chip:hover { background: #fee2e2; color: #991b1b; border-color: #fecaca; }
-QPushButton#stop { background: #ef4444; color: white; border: none; border-radius: 8px; padding: 8px 18px; font-weight: bold; }
-"""
-
 
 # ---------------------------------------------------------------- 백그라운드 작업
 class ChatWorker(QThread):
@@ -233,7 +218,7 @@ class MemoryDialog(QDialog):
         self.resize(560, 440)
         lay = QVBoxLayout(self)
         info = QLabel("비서가 대화에서 기억한 내용이에요. 더블클릭하면 수정할 수 있어요.\n이 내용은 PC 안에만 저장돼요.")
-        info.setStyleSheet("color: #6b7280;")
+        info.setStyleSheet(f"color: {style.P['muted']};")
         lay.addWidget(info)
         self.list = QListWidget()
         self.list.setWordWrap(True)
@@ -299,32 +284,83 @@ class MemoryDialog(QDialog):
 
 # ---------------------------------------------------------------- 위젯
 class Bubble(QFrame):
-    speak_requested = Signal(object)
+    """말풍선. 폭은 내용에 맞추되 max_width를 넘지 않는다."""
 
-    def __init__(self, role: str, text: str = ""):
+    speak_requested = Signal(object)
+    PAD_X = 14
+
+    def __init__(self, role: str, text: str = "", max_width: int = 600):
         super().__init__()
         self.raw = ""
+        self.role = role
+        self.max_width = max_width
+        self.speaking = False
         self.speak_btn = None
         self.setObjectName("userBubble" if role == "user" else "assistantBubble")
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(14, 10, 14, 10)
+        lay.setContentsMargins(self.PAD_X, 10, self.PAD_X, 10)
+        lay.setSpacing(2)
         self.label = QLabel()
+        self.label.setFont(style.font())
         self.label.setWordWrap(True)
-        self.label.setTextFormat(Qt.MarkdownText)
+        self.label.setTextFormat(Qt.RichText)
         self.label.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.LinksAccessibleByMouse)
         self.label.setOpenExternalLinks(True)
-        self.label.setStyleSheet("font-size: 14px; color: #111827;")
         lay.addWidget(self.label)
         if role == "assistant":
-            self.speak_btn = QPushButton("🔊 읽기", objectName="speak")
+            # 읽기 버튼은 평소엔 투명, 말풍선에 마우스를 올리거나 읽는 중일 때만 보인다
+            self.speak_btn = QPushButton(objectName="speak")
             self.speak_btn.setCursor(Qt.PointingHandCursor)
+            self.speak_btn.setToolTip("소리 내어 읽기")
+            style.set_icon(self.speak_btn, "volume", "muted", 14)
             self.speak_btn.clicked.connect(lambda: self.speak_requested.emit(self))
-            lay.addWidget(self.speak_btn, 0, Qt.AlignRight)
+            self.speak_btn.setFixedSize(26, 26)
+            self._fade = QGraphicsOpacityEffect(self.speak_btn)
+            self._fade.setOpacity(0.0)
+            self.speak_btn.setGraphicsEffect(self._fade)
+            self.speak_btn.installEventFilter(self)  # 버튼 위에 마우스가 있어도 보이게
+            # 버튼은 말풍선 밖(옆)에 둔다 → ChatView.add가 같은 줄에 붙인다
         self.set_text(text)
+
+    def eventFilter(self, obj, e):
+        if obj is self.speak_btn and e.type() in (e.Type.Enter, e.Type.Leave):
+            self._fade.setOpacity(1.0 if e.type() == e.Type.Enter or self.speaking or self.underMouse() else 0.0)
+        return False
 
     def set_text(self, text: str):
         self.raw = text
-        self.label.setText(text or "…")
+        self.label.setText(style.to_html(text) if text else f'<span style="color:{style.P["muted"]};">…</span>')
+        self._fit()
+
+    def restyle(self):
+        """테마가 바뀌었을 때: 글꼴과 (테마 색이 들어간) HTML을 다시 만든다."""
+        self.label.setFont(style.font())
+        self.set_text(self.raw)
+
+    def set_max_width(self, w: int):
+        if w != self.max_width:
+            self.max_width = w
+            self._fit()
+
+    def _fit(self):
+        """글 길이에 맞는 폭: 줄바꿈 없이 그렸을 때의 폭과 최대 폭 중 작은 쪽."""
+        doc = QTextDocument()
+        doc.setDefaultFont(self.label.font())
+        doc.setDocumentMargin(0)
+        doc.setHtml(self.label.text())
+        inner_max = self.max_width - self.PAD_X * 2
+        ideal = math.ceil(doc.idealWidth()) + 4
+        # 코드 상자는 '가득 채우기' 표라서 위 계산에선 가장 좁게 잡힌다 → 코드 줄 길이를 따로 잰다
+        if "<pre" in self.label.text():
+            mono = QFont("Consolas")
+            mono.setPixelSize(style.T.size - 2)
+            fm = QFontMetrics(mono)
+            code = re.findall(r"<pre[^>]*>(.*?)</pre>", self.label.text(), re.S)
+            longest = max((fm.horizontalAdvance(html.unescape(re.sub(r"<[^>]+>", "", line)))
+                           for block in code for line in block.split("\n")), default=0)
+            ideal = max(ideal, longest + 24)  # 상자 안쪽 여백
+        width = min(ideal, inner_max)
+        self.label.setFixedWidth(max(width, 24))
 
     def set_speakable(self, on: bool):
         if self.speak_btn:
@@ -332,60 +368,103 @@ class Bubble(QFrame):
 
     def set_speaking(self, on: bool):
         if self.speak_btn:
-            self.speak_btn.setText("⏹ 멈추기" if on else "🔊 읽기")
+            self.speaking = on
+            style.set_icon(self.speak_btn, "stop" if on else "volume", "accent" if on else "muted", 14)
+            self.speak_btn.setToolTip("읽기 멈추기" if on else "소리 내어 읽기")
+            self._fade.setOpacity(1.0 if on or self.underMouse() else 0.0)
+
+    def enterEvent(self, e):
+        if self.speak_btn:
+            self._fade.setOpacity(1.0)
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        if self.speak_btn and not self.speaking:
+            self._fade.setOpacity(0.0)
+        super().leaveEvent(e)
 
 
 class ChatView(QScrollArea):
     speak_requested = Signal(object)
+    COLUMN = 820  # 넓은 창에서도 대화 줄이 너무 길어지지 않게 가운데 기둥 폭
 
     def __init__(self):
         super().__init__()
         self.setWidgetResizable(True)
         self.setFrameShape(QFrame.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         inner = QWidget()
         inner.setObjectName("chatArea")
         self.vbox = QVBoxLayout(inner)
-        self.vbox.setContentsMargins(24, 16, 24, 16)
-        self.vbox.setSpacing(12)
+        self.vbox.setSpacing(14)
         self.vbox.addStretch(1)
         self.setWidget(inner)
         self.verticalScrollBar().rangeChanged.connect(self._maybe_scroll)
         self._follow = True
+        self.compact = False
+        self.bubbles: list[Bubble] = []
+        self._layout_margins()
 
     def set_compact(self, compact: bool):
-        self.vbox.setContentsMargins(*((10, 8, 10, 8) if compact else (24, 16, 24, 16)))
-        self.vbox.setSpacing(8 if compact else 12)
+        self.compact = compact
+        self.vbox.setSpacing(8 if compact else 14)
+        self._layout_margins()
+
+    def _layout_margins(self):
+        w = self.viewport().width()
+        side = 10 if self.compact else max(24, (w - self.COLUMN) // 2)
+        self.vbox.setContentsMargins(side, 8 if self.compact else 20, side, 8 if self.compact else 20)
+        for b in self.bubbles:
+            b.set_max_width(self._bubble_max(b.role))
+
+    def _bubble_max(self, role: str) -> int:
+        col = min(self.viewport().width(), self.COLUMN) - (20 if self.compact else 48)
+        return max(160, int(col * (0.85 if role == "user" else 0.92)) - (0 if role == "user" else 30))
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._layout_margins()
 
     def clear(self):
+        self.bubbles.clear()
         while self.vbox.count() > 1:
             w = self.vbox.takeAt(0).widget()
             if w:
+                w.hide()  # 지워지기를 기다리는 동안 잠깐 겹쳐 보이지 않게
                 w.deleteLater()
 
     def add(self, role: str, text: str = "") -> Bubble:
         if role == "user":
             text = files.display_text(text)
-        bubble = Bubble(role, text)
+        bubble = Bubble(role, text, self._bubble_max(role))
         bubble.speak_requested.connect(self.speak_requested)
+        bubble.destroyed.connect(lambda *_, b=bubble: self.bubbles.remove(b) if b in self.bubbles else None)
+        self.bubbles.append(bubble)
         row = QHBoxLayout()
         holder = QWidget()
         holder.setLayout(row)
         row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(4)
         if role == "user":
             row.addStretch(1)
-            row.addWidget(bubble, 4)
+            row.addWidget(bubble)
         else:
-            row.addWidget(bubble, 5)
+            row.addWidget(bubble)
+            if bubble.speak_btn:
+                row.addWidget(bubble.speak_btn, 0, Qt.AlignBottom)
             row.addStretch(1)
         self.vbox.insertWidget(self.vbox.count() - 1, holder)
         self._follow = True
         return bubble
 
     def show_placeholder(self, text: str):
-        lbl = QLabel(text)
+        lbl = QLabel(text, objectName="placeholder")
         lbl.setAlignment(Qt.AlignCenter)
-        lbl.setStyleSheet("color: #6b7280; font-size: 15px;")
         self.vbox.insertWidget(self.vbox.count() - 1, lbl)
+
+    def restyle(self):
+        for b in self.bubbles:
+            b.restyle()
 
     def _maybe_scroll(self, _min, maximum):
         if self._follow:
@@ -413,12 +492,30 @@ class InputBox(QPlainTextEdit):
 
 
 class SettingsDialog(QDialog):
-    def __init__(self, settings: dict, parent=None, voices: list[str] | None = None):
+    def __init__(self, settings: dict, parent=None, voices: list[str] | None = None,
+                 models: list[str] | None = None, refresh=None):
         super().__init__(parent)
         self.setWindowTitle("설정")
-        self.resize(520, 380)
-        form = QFormLayout(self)
+        self.resize(600, 520)
+        general = QWidget()
+        form = QFormLayout(general)
+        # 대화 모델 (예전엔 위쪽 막대에 있었다)
+        self.model = QComboBox()
+        self._refresh = refresh
+        self._fill_models(models or [], settings.get("model", ""))
+        model_row = QHBoxLayout()
+        model_row.addWidget(self.model, 1)
+        refresh_btn = QPushButton("새로고침")
+        refresh_btn.setToolTip("Ollama에 새로 받은 모델 목록 다시 읽기")
+        refresh_btn.clicked.connect(self._on_refresh)
+        model_row.addWidget(refresh_btn)
         self.host = QLineEdit(settings["host"])
+        self.user_nickname = QLineEdit(settings.get("user_nickname", ""))
+        self.user_nickname.setPlaceholderText("비서가 나를 부르는 이름 (예: 지은, 대장님)")
+        self.user_nickname.setMaxLength(12)
+        self.assistant_name = QLineEdit(settings.get("assistant_name", ""))
+        self.assistant_name.setPlaceholderText(f"비워두면 '{persona.DEFAULT_ASSISTANT}' (예: 루나)")
+        self.assistant_name.setMaxLength(12)
         self.system = QPlainTextEdit(settings["system_prompt"])
         self.temp = QDoubleSpinBox()
         self.temp.setRange(0.0, 2.0)
@@ -447,6 +544,9 @@ class SettingsDialog(QDialog):
         self.web_enabled.setChecked(bool(settings.get("web_enabled", True)))
         self.weather_place = QLineEdit(settings.get("weather_place", "서울"))
         self.weather_place.setPlaceholderText("예: 서울, 부산, 제주")
+        form.addRow("대화 모델", model_row)
+        form.addRow("내 닉네임", self.user_nickname)
+        form.addRow("비서 이름", self.assistant_name)
         form.addRow("비서 성격 (시스템 프롬프트)", self.system)
         form.addRow("창의성 (temperature)", self.temp)
         form.addRow("기억 길이 (num_ctx)", self.ctx)
@@ -458,14 +558,130 @@ class SettingsDialog(QDialog):
         form.addRow("", self.web_enabled)
         form.addRow("날씨 기본 지역", self.weather_place)
         form.addRow("Ollama 주소", self.host)
+
+        tabs = QTabWidget()
+        tabs.addTab(general, "일반")
+        tabs.addTab(self._build_theme_tab(settings), "테마")
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Save).setText("저장")
+        buttons.button(QDialogButtonBox.Cancel).setText("취소")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
-        form.addRow(buttons)
+        outer = QVBoxLayout(self)
+        outer.addWidget(tabs)
+        outer.addWidget(buttons)
+
+    # ---- 테마 탭 ----
+    def _build_theme_tab(self, settings: dict) -> QWidget:
+        th = style.Theme.from_settings(settings)
+        w = QWidget()
+        form = QFormLayout(w)
+        form.setVerticalSpacing(12)
+
+        mode_row = QHBoxLayout()
+        self.mode_light = QRadioButton("밝게")
+        self.mode_dark = QRadioButton("어둡게")
+        (self.mode_dark if th.mode == "dark" else self.mode_light).setChecked(True)
+        mode_row.addWidget(self.mode_light)
+        mode_row.addWidget(self.mode_dark)
+        mode_row.addStretch(1)
+        form.addRow("화면 모드", mode_row)
+
+        # 강조 색: 견본 + 직접 고르기
+        self.accent = th.accent
+        accent_row = QHBoxLayout()
+        accent_row.setSpacing(8)
+        self.accent_group = QButtonGroup(self)
+        for name, hexv in style.ACCENTS.items():
+            b = QPushButton()
+            b.setCheckable(True)
+            b.setFixedSize(28, 28)
+            b.setToolTip(name)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setProperty("hex", hexv)
+            b.setStyleSheet(self._swatch_qss(hexv))
+            self.accent_group.addButton(b)
+            accent_row.addWidget(b)
+            if hexv.lower() == th.accent.lower():
+                b.setChecked(True)
+        self.accent_group.buttonClicked.connect(lambda b: self._set_accent(b.property("hex"), from_swatch=True))
+        self.custom_swatch = QPushButton("직접 고르기…")
+        self.custom_swatch.setCursor(Qt.PointingHandCursor)
+        self.custom_swatch.clicked.connect(self._pick_accent)
+        accent_row.addSpacing(6)
+        accent_row.addWidget(self.custom_swatch)
+        accent_row.addStretch(1)
+        form.addRow("강조 색", accent_row)
+
+        self.font_box = QFontComboBox()
+        self.font_box.setWritingSystem(QFontDatabase.WritingSystem.Korean)  # 한글이 되는 글꼴만
+        self.font_box.setCurrentFont(QFont(th.font))
+        form.addRow("글꼴", self.font_box)
+
+        self.size_box = QComboBox()
+        for label, px in style.FONT_SIZES.items():
+            self.size_box.addItem(f"{label} ({px}px)", px)
+        nearest = min(range(self.size_box.count()), key=lambda i: abs(self.size_box.itemData(i) - th.size))
+        self.size_box.setCurrentIndex(nearest)
+        form.addRow("글자 크기", self.size_box)
+
+        self.preview = ThemePreview()
+        form.addRow("미리보기", self.preview)
+
+        for sig in (self.mode_light.toggled, self.font_box.currentFontChanged, self.size_box.currentIndexChanged):
+            sig.connect(lambda *_: self._update_preview())
+        self._update_custom_label()
+        self._update_preview()
+        return w
+
+    @staticmethod
+    def _swatch_qss(hexv: str) -> str:
+        return (f"QPushButton {{ background: {hexv}; border: 2px solid transparent; border-radius: 14px; }}"
+                f"QPushButton:checked {{ border: 3px solid palette(window-text); }}")
+
+    def _set_accent(self, hexv: str, from_swatch: bool = False):
+        self.accent = hexv
+        if not from_swatch:  # 직접 고른 색이면 견본 선택을 모두 끈다
+            self.accent_group.setExclusive(False)
+            for b in self.accent_group.buttons():
+                b.setChecked(b.property("hex").lower() == hexv.lower())
+            self.accent_group.setExclusive(True)
+        self._update_custom_label()
+        self._update_preview()
+
+    def _pick_accent(self):
+        c = QColorDialog.getColor(QColor(self.accent), self, "강조 색 고르기")
+        if c.isValid():
+            self._set_accent(c.name())
+
+    def _update_custom_label(self):
+        preset = any(self.accent.lower() == h.lower() for h in style.ACCENTS.values())
+        self.custom_swatch.setText("직접 고르기…" if preset else f"직접 고른 색 {self.accent}")
+
+    def _theme(self) -> style.Theme:
+        return style.Theme("dark" if self.mode_dark.isChecked() else "light", self.accent,
+                           self.font_box.currentFont().family(), int(self.size_box.currentData()))
+
+    def _update_preview(self):
+        self.preview.set_theme(self._theme())
+
+    def _fill_models(self, models: list[str], current: str):
+        self.model.clear()
+        self.model.addItems(models or ["(모델 없음 — Ollama 확인)"])
+        self.model.setEnabled(bool(models))
+        if current in models:
+            self.model.setCurrentText(current)
+
+    def _on_refresh(self):
+        if self._refresh:
+            self._fill_models(self._refresh(), self.model.currentText())
 
     def values(self) -> dict:
         return {
+            **({"model": self.model.currentText()} if self.model.isEnabled() else {}),
             "host": self.host.text().strip(),
+            "user_nickname": self.user_nickname.text().strip(),
+            "assistant_name": self.assistant_name.text().strip(),
             "system_prompt": self.system.toPlainText().strip(),
             "temperature": self.temp.value(),
             "num_ctx": self.ctx.value(),
@@ -476,7 +692,54 @@ class SettingsDialog(QDialog):
             "tts_rate": self.tts_rate.value(),
             "web_enabled": self.web_enabled.isChecked(),
             "weather_place": self.weather_place.text().strip() or "서울",
+            "theme_mode": self._theme().mode,
+            "theme_accent": self._theme().accent,
+            "theme_font": self._theme().font,
+            "theme_font_size": self._theme().size,
         }
+
+
+class ThemePreview(QFrame):
+    """설정창 테마 탭의 미리보기: 실제 화면과 같은 스타일시트로 말풍선·버튼을 작게 그린다."""
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("chatArea")
+        self.setMinimumHeight(180)
+        v = QVBoxLayout(self)
+        v.setContentsMargins(14, 12, 14, 12)
+        v.setSpacing(10)
+        self.labels = []
+        for role, text in (("user", "내일 일정 알려줘"), ("assistant", "12/3(목) 14:00 치과 예약이 있어요.\n잊지 않게 알려드릴게요!")):
+            bubble = QFrame(objectName="userBubble" if role == "user" else "assistantBubble")
+            bl = QVBoxLayout(bubble)
+            bl.setContentsMargins(12, 8, 12, 8)
+            lbl = QLabel(text)
+            bl.addWidget(lbl)
+            self.labels.append(lbl)
+            row = QHBoxLayout()
+            if role == "user":
+                row.addStretch(1)
+            row.addWidget(bubble)
+            if role != "user":
+                row.addStretch(1)
+            v.addLayout(row)
+        row = QHBoxLayout()
+        self.new_btn = QPushButton("새 대화", objectName="newChat")
+        self.send_btn = QPushButton(objectName="send")
+        self.send_btn.setFixedSize(34, 34)
+        style.set_icon(self.send_btn, "send", "white", 15)
+        row.addWidget(self.new_btn)
+        row.addStretch(1)
+        row.addWidget(self.send_btn)
+        v.addLayout(row)
+
+    def set_theme(self, th: "style.Theme"):
+        p = style.palette(th)
+        self.setStyleSheet(style.main_qss(th) + f"QFrame#chatArea {{ background: {p['bg']}; border: 1px solid {p['border']}; border-radius: 10px; }}")
+        for lbl in self.labels:
+            lbl.setFont(style.font(theme=th))
+        self.new_btn.setFont(style.font(th.size - 1, bold=True, theme=th))
 
 
 # ---------------------------------------------------------------- 메인 창
@@ -504,10 +767,10 @@ class MainWindow(QMainWindow):
         self.answer_text = ""
         self.thinking = False
 
-        self.setWindowTitle("로컬 AI 비서")
+        self.setWindowTitle(persona.display_name(self.settings.get("assistant_name", "")))
         self.resize(1100, 760)
-        self.setStyleSheet(STYLE)
         self._build()
+        self.apply_theme()
 
         # 스트리밍 중 화면 갱신을 50ms 단위로 묶어서 부드럽게
         self.render_timer = QTimer(self, interval=50)
@@ -519,64 +782,74 @@ class MainWindow(QMainWindow):
 
     # ---- 화면 구성 ----
     def _build(self):
+        style.icon_family()  # 아이콘 글꼴 불러오기
+
+        # ---- 사이드바 ----
         sidebar = QWidget(objectName="sidebar")
+        sidebar.setMinimumWidth(200)
         sv = QVBoxLayout(sidebar)
-        sv.setContentsMargins(10, 10, 10, 10)
-        new_btn = QPushButton("+ 새 대화")
+        sv.setContentsMargins(10, 12, 10, 10)
+        sv.setSpacing(2)
+        new_btn = QPushButton("새 대화", objectName="newChat")
+        style.set_icon(new_btn, "add", "white", 14, "새 대화")
+        new_btn.setCursor(Qt.PointingHandCursor)
         new_btn.clicked.connect(self.new_conversation)
+        sv.addWidget(new_btn)
+        sv.addWidget(QLabel("대화", objectName="sideCaption"))
         self.conv_list = QListWidget()
         self.conv_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.conv_list.setTextElideMode(Qt.ElideRight)
         self.conv_list.itemClicked.connect(lambda it: self.open_conversation(it.data(Qt.UserRole)))
         self.conv_list.setContextMenuPolicy(Qt.CustomContextMenu)
         self.conv_list.customContextMenuRequested.connect(self._conv_menu)
-        memory_btn = QPushButton("🧠 나에 대한 기억")
-        memory_btn.clicked.connect(lambda: MemoryDialog(self.storage, self).exec())
-        settings_btn = QPushButton("⚙ 설정")
-        settings_btn.clicked.connect(self.open_settings)
-        sv.addWidget(new_btn)
         sv.addWidget(self.conv_list, 1)
-        calendar_btn = QPushButton("📅 캘린더")
-        calendar_btn.clicked.connect(self.open_calendar)
-        sv.addWidget(calendar_btn)
-        sv.addWidget(memory_btn)
-        sv.addWidget(settings_btn)
+        for name, text, slot in (("calendar", "캘린더", self.open_calendar),
+                                 ("memory", "나에 대한 기억", lambda: MemoryDialog(self.storage, self).exec()),
+                                 ("settings", "설정", self.open_settings)):
+            b = QPushButton(objectName="navBtn")
+            style.set_icon(b, name, "sidebar_text", 16, "  " + text)
+            b.setCursor(Qt.PointingHandCursor)
+            b.clicked.connect(slot)
+            sv.addWidget(b)
 
-        main = QWidget()
+        main = QWidget(objectName="mainArea")
         mv = QVBoxLayout(main)
         mv.setContentsMargins(0, 0, 0, 0)
         mv.setSpacing(0)
 
-        top = QHBoxLayout()
-        top.setContentsMargins(16, 10, 16, 10)
-        top.addWidget(QLabel("모델:"))
-        self.model_box = QComboBox()
-        self.model_box.setMinimumWidth(220)
-        self.model_box.currentTextChanged.connect(self._model_changed)
-        refresh = QPushButton("새로고침")
-        refresh.clicked.connect(self.refresh_models)
-        self.status = QLabel()
-        self.status.setStyleSheet("color: #6b7280;")
-        top.addWidget(self.model_box)
-        top.addWidget(refresh)
-        self.auto_tts = QCheckBox("🔊 자동 읽기", objectName="autoTts")
-        self.auto_tts.setToolTip("답변이 끝나면 소리 내어 읽어줘요")
-        self.auto_tts.setChecked(bool(self.settings["auto_tts"]))
-        self.auto_tts.toggled.connect(self._auto_tts_toggled)
-        top.addSpacing(12)
-        top.addWidget(self.auto_tts)
-        top.addStretch(1)
+        # ---- 위쪽 막대: 대화 제목 + 상태 + 아이콘 버튼 (모델 선택은 설정으로 옮김) ----
+        top_bar = QWidget(objectName="topBar")
+        top = QHBoxLayout(top_bar)
+        top.setContentsMargins(20, 10, 12, 10)
+        self.conv_title = QLabel(objectName="convTitle")
+        self.status = QLabel(objectName="statusLabel")
+        top.addWidget(self.conv_title, 1)
         top.addWidget(self.status)
-        mini_btn = QPushButton("🗗 미니")
-        mini_btn.setToolTip("작은 창으로 구석에 띄우기 (Ctrl+Shift+M)")
+        top.addSpacing(8)
+        self.auto_tts = QPushButton(objectName="iconBtn")
+        self.auto_tts.setCheckable(True)
+        self.auto_tts.setChecked(bool(self.settings["auto_tts"]))
+        self.auto_tts.setToolTip("자동 읽기: 답변이 끝나면 소리 내어 읽어요")
+        self.auto_tts.setCursor(Qt.PointingHandCursor)
+        style.set_icon(self.auto_tts, "volume", "muted", 16)
+        self.auto_tts.toggled.connect(self._auto_tts_toggled)
+        top.addWidget(self.auto_tts)
+        mini_btn = QPushButton(objectName="iconBtn")
+        mini_btn.setToolTip("미니 창으로 구석에 띄우기 (Ctrl+Shift+M)")
+        mini_btn.setCursor(Qt.PointingHandCursor)
+        style.set_icon(mini_btn, "mini", "muted", 16)
         mini_btn.clicked.connect(self.enter_mini)
         top.addWidget(mini_btn)
-        mv.addLayout(top)
+        mv.addWidget(top_bar)
+
+        # 대화 모델 목록은 화면에 보이지 않게 들고 있다 (설정창에서 고름)
+        self.model_box = QComboBox(self)
+        self.model_box.hide()
+        self.model_box.currentTextChanged.connect(self._model_changed)
 
         # 대화 화면(말풍선 + 첨부 칩 + 입력줄)을 한 묶음으로 → 미니 창으로 통째로 옮길 수 있게
         self.main_layout = mv
-        self.chat_panel = QWidget(objectName="chatPanel")
-        self.chat_panel.setStyleSheet(STYLE)  # 미니 창으로 옮겨가도 말풍선·버튼 모양이 유지되게
+        self.chat_panel = QWidget(objectName="chatPanel")  # 스타일은 apply_theme()가 입힌다
         cp = QVBoxLayout(self.chat_panel)
         cp.setContentsMargins(0, 0, 0, 0)
         cp.setSpacing(0)
@@ -592,44 +865,130 @@ class MainWindow(QMainWindow):
         self.chips.hide()
         cp.addWidget(self.chips)
 
+        # ---- 입력줄: 둥근 상자 하나에 [첨부][마이크] 입력칸 [보내기] ----
         bottom = QHBoxLayout()
         self.bottom_row = bottom
-        bottom.setContentsMargins(16, 10, 16, 16)
-        attach_btn = QPushButton("📎", objectName="attach")
+        composer = QFrame(objectName="composer")
+        self.composer = composer
+        row = QHBoxLayout(composer)
+        row.setContentsMargins(8, 6, 6, 6)
+        row.setSpacing(2)
+        attach_btn = QPushButton(objectName="tool")
         attach_btn.setToolTip("txt, md 파일 첨부 (창에 끌어다 놓아도 돼요)")
+        attach_btn.setCursor(Qt.PointingHandCursor)
+        style.set_icon(attach_btn, "attach", "muted", 17)
+        attach_btn.setFixedSize(34, 34)
         attach_btn.clicked.connect(self.pick_files)
-        bottom.addWidget(attach_btn, 0, Qt.AlignBottom)
-        self.mic_btn = QPushButton("🎤", objectName="mic")
+        self.mic_btn = QPushButton(objectName="tool")
         self.mic_btn.setToolTip("음성 입력 (Ctrl+M) — 누르고 말한 뒤 다시 누르세요")
+        self.mic_btn.setCursor(Qt.PointingHandCursor)
+        style.set_icon(self.mic_btn, "mic", "muted", 17)
+        self.mic_btn.setFixedHeight(34)
+        self.mic_btn.setMinimumWidth(34)
+        self.mic_btn.setMaximumWidth(34)  # 녹음 중에만 시간 표시를 위해 넓어진다
         self.mic_btn.clicked.connect(self.toggle_recording)
-        bottom.addWidget(self.mic_btn, 0, Qt.AlignBottom)
         # 미니 창에서도 되도록 앱 전체 단축키로
         QShortcut(QKeySequence("Ctrl+M"), self, activated=self.toggle_recording, context=Qt.ApplicationShortcut)
         QShortcut(QKeySequence("Ctrl+Shift+M"), self, activated=self.toggle_mini, context=Qt.ApplicationShortcut)
         self.rec_timer = QTimer(self, interval=100)
         self.rec_timer.timeout.connect(self._update_recording)
         self.input = InputBox(objectName="input")
-        self.input.setPlaceholderText("메시지를 입력하세요 (Enter 보내기, Shift+Enter 줄바꿈, 📎 또는 끌어다 놓기로 파일 첨부)")
-        self.input.setFixedHeight(80)
+        self.input.setToolTip("Enter 보내기 · Shift+Enter 줄바꿈 · 파일은 끌어다 놓기")
         self.input.submitted.connect(self.send)
         self.input.files_dropped.connect(self.add_files)
-        self.send_btn = QPushButton("보내기", objectName="send")
+        self.input.document().setDocumentMargin(6)
+        self.input.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)  # 높이가 저절로 늘어나므로 막대 불필요
+        self.input.textChanged.connect(self._grow_input)
+        self.send_btn = QPushButton(objectName="send")
+        self.send_btn.setToolTip("보내기 (Enter)")
+        self.send_btn.setCursor(Qt.PointingHandCursor)
+        style.set_icon(self.send_btn, "send", "white", 15)
+        self.send_btn.setFixedSize(34, 34)
         self.send_btn.clicked.connect(self.send)
-        self.stop_btn = QPushButton("중지", objectName="stop")
+        self.stop_btn = QPushButton(objectName="stop")
+        self.stop_btn.setToolTip("답변 멈추기")
+        self.stop_btn.setCursor(Qt.PointingHandCursor)
+        style.set_icon(self.stop_btn, "stop", "white", 13)
+        self.stop_btn.setFixedSize(34, 34)
         self.stop_btn.clicked.connect(self.stop)
         self.stop_btn.hide()
-        bottom.addWidget(self.input, 1)
-        bottom.addWidget(self.send_btn)
-        bottom.addWidget(self.stop_btn)
+        row.addWidget(attach_btn, 0, Qt.AlignBottom)
+        row.addWidget(self.mic_btn, 0, Qt.AlignBottom)
+        row.addWidget(self.input, 1)
+        row.addWidget(self.send_btn, 0, Qt.AlignBottom)
+        row.addWidget(self.stop_btn, 0, Qt.AlignBottom)
+        bottom.addWidget(composer)
         cp.addLayout(bottom)
+        self._style_for(mini=False)
 
         split = QSplitter()
+        split.setHandleWidth(1)
         split.addWidget(sidebar)
         split.addWidget(main)
-        split.setSizes([240, 860])
+        split.setSizes([230, 870])
         split.setChildrenCollapsible(False)
         self.setAcceptDrops(True)
         self.setCentralWidget(split)
+
+    def _grow_input(self):
+        """입력칸 높이를 글 줄 수에 맞춘다 (한 줄 34px ~ 최대 _input_max)."""
+        doc = self.input.document()
+        # 이 입력칸(QPlainTextEdit)은 문서 높이를 픽셀이 아니라 '줄 수'로 알려준다
+        lines = max(1, int(doc.size().height()))
+        h = lines * self.input.fontMetrics().lineSpacing() + int(doc.documentMargin() * 2) + 10
+        self.input.setFixedHeight(max(34, min(h, getattr(self, "_input_max", 160))))
+
+    def apply_theme(self):
+        """설정의 테마(밝게/어둡게·강조 색·글꼴·크기)를 모든 창에 입힌다. 다시 켤 필요 없음."""
+        style.apply(self.settings)
+        app = QApplication.instance()
+        if app:
+            app.setPalette(style.qt_palette())  # 설정창·메시지 상자 같은 기본 위젯
+            app.setFont(style.font(style.T.size - 1))
+        qss = style.main_qss()
+        self.setStyleSheet(qss)
+        self.chat_panel.setStyleSheet(qss)  # 미니 창으로 옮겨가도 모양이 유지되게
+        style.refresh_icons()
+        self.input.setFont(style.font())
+        self.chat.restyle()
+        self._grow_input()
+        if self.mini:
+            self.mini.apply_theme()
+        if self.calendar_dialog:
+            self.calendar_dialog.apply_theme()
+
+    def _update_title(self):
+        title = ""
+        if self.conv_id is not None:
+            row = next((c for c in self.storage.list_conversations() if c["id"] == self.conv_id), None)
+            title = row["title"] if row else ""
+        self.conv_title.setText(title or "새 대화")
+
+    # ---- 이름 ----
+    def _apply_names(self):
+        name = persona.display_name(self.settings.get("assistant_name", ""))
+        self.setWindowTitle(name)
+        if self.mini:
+            self.mini.set_name(name)
+        if self.conv_id is None and not self.worker:
+            self._show_empty()
+
+    def _handle_name_change(self, typed: str) -> bool:
+        """'나를 ○○라고 불러줘', '네 이름은 ○○로 하자' → 설정을 바꾸고 코드가 바로 답한다."""
+        changes = persona.detect(typed)
+        if not changes:
+            return False
+        self.settings.update(changes)
+        self.storage.save_settings(changes)
+        answer = persona.reply(changes)
+        self.storage.add_message(self.conv_id, "assistant", answer)
+        bubble = self.chat.add("assistant", answer)
+        self._apply_names()
+        self.status.setText("✏ 이름 설정을 바꿨어요")
+        if self.settings.get("auto_tts"):
+            self.speak_bubble(bubble)
+        self._mini_preview("💬 " + answer)
+        return True
 
     # ---- 미니 창 ----
     def toggle_mini(self):
@@ -640,17 +999,21 @@ class MainWindow(QMainWindow):
 
     def _style_for(self, mini: bool):
         self.chat.set_compact(mini)
-        self.input.setFixedHeight(46 if mini else 80)
-        self.input.setPlaceholderText(
-            "메시지 입력 (Enter)" if mini
-            else "메시지를 입력하세요 (Enter 보내기, Shift+Enter 줄바꿈, 📎 또는 끌어다 놓기로 파일 첨부)"
-        )
-        self.bottom_row.setContentsMargins(*((8, 6, 8, 4) if mini else (16, 10, 16, 16)))
-        self.chips_row.setContentsMargins(*((8, 4, 8, 0) if mini else (16, 6, 16, 0)))
+        self._input_max = 90 if mini else 160
+        self._grow_input()
+        self.input.setPlaceholderText("메시지 입력" if mini else "메시지를 입력하세요")
+        if mini:
+            self.bottom_row.setContentsMargins(8, 6, 8, 6)
+            self.composer.setMaximumWidth(16777215)
+        else:
+            self.bottom_row.setContentsMargins(24, 8, 24, 18)
+            self.composer.setMaximumWidth(ChatView.COLUMN - 48)  # 말풍선 기둥과 폭을 맞춘다
+        self.chips_row.setContentsMargins(*((8, 4, 8, 0) if mini else (24, 6, 24, 0)))
 
     def enter_mini(self):
         if self.mini is None:
             self.mini = MiniWindow()
+            self.mini.set_name(persona.display_name(self.settings.get("assistant_name", "")))
             self.mini.restore_requested.connect(self.exit_mini)
             self.mini.close_requested.connect(self.close)
             self.mini.geometry_changed.connect(self._save_mini_geometry)
@@ -783,7 +1146,10 @@ class MainWindow(QMainWindow):
 
     def _show_empty(self):
         self.chat.clear()
-        self.chat.show_placeholder("무엇이든 물어보세요 🙂\n모든 대화는 이 PC 안에서만 처리돼요.")
+        nick = self.settings.get("user_nickname", "")
+        name = persona.display_name(self.settings.get("assistant_name", ""))
+        intro = f"저는 {name}{'이에요' if persona.has_batchim(name) else '예요'}."
+        self.chat.show_placeholder(f"안녕하세요{', ' + nick if nick else ''}! 🙂\n{intro} 무엇이든 물어보세요.\n모든 대화는 이 PC 안에서만 처리돼요.")
 
     def new_conversation(self):
         if self.worker:
@@ -792,6 +1158,7 @@ class MainWindow(QMainWindow):
         self.conv_id = None
         self.conv_list.clearSelection()
         self._show_empty()
+        self._update_title()
         self.input.setFocus()
 
     def open_conversation(self, conv_id: int):
@@ -803,6 +1170,7 @@ class MainWindow(QMainWindow):
         for m in self.storage.get_messages(conv_id):
             self.chat.add(m["role"], m["content"])
         self.reload_conversations()
+        self._update_title()
 
     def _conv_menu(self, pos):
         it = self.conv_list.itemAt(pos)
@@ -830,15 +1198,26 @@ class MainWindow(QMainWindow):
     # ---- 설정 ----
     def open_settings(self):
         speaker = self._get_speaker()
-        dlg = SettingsDialog(self.settings, self, speaker.voice_names() if speaker else [])
+        models = [self.model_box.itemText(i) for i in range(self.model_box.count())]
+
+        def refresh():
+            self.refresh_models()
+            return [self.model_box.itemText(i) for i in range(self.model_box.count())]
+
+        dlg = SettingsDialog(self.settings, self, speaker.voice_names() if speaker else [], models, refresh)
         if dlg.exec():
             vals = dlg.values()
+            if vals.get("model") and vals["model"] != self.model_box.currentText():
+                self.model_box.setCurrentText(vals["model"])
+                self._warm_up()
             self.settings.update(vals)
             self.storage.save_settings(vals)
             self.client = OllamaClient(self.settings["host"], int(self.settings["num_ctx"]))
             self.refresh_models()
             self._prefetch_weather()  # 기본 지역이 바뀌었을 수 있어서
+            self._apply_names()
             self._apply_tts_settings()
+            self.apply_theme()
 
     # ---- 채팅 ----
     def send(self):
@@ -858,19 +1237,23 @@ class MainWindow(QMainWindow):
             self.chat.clear()
             title = typed.replace("\n", " ") if typed else attached[0].name
             self.conv_id = self.storage.create_conversation(title[:30] + ("…" if len(title) > 30 else ""))
+            self._update_title()
         self.storage.add_message(self.conv_id, "user", text)
         self.reload_conversations()
         self.input.clear()
         self.attachments = []
         self._render_chips()
         self.chat.add("user", text)
+        if typed and not attached and self._handle_name_change(typed):
+            return
 
         history = [
             {"role": m["role"], "content": agent.strip_action_lines(m["content"]) if m["role"] == "assistant" else m["content"]}
             for m in self.storage.get_messages(self.conv_id)
         ]
+        names = persona.system_prompt(self.settings.get("user_nickname", ""), self.settings.get("assistant_name", ""))
         system = memory.build_system_prompt(
-            self.settings.get("system_prompt", "").strip(),
+            ((names + "\n") if names else "") + self.settings.get("system_prompt", "").strip(),
             [(m["content"], m["created_at"]) for m in self.storage.list_memories()],
         ).strip()
         system += "\n\n" + clock.time_context()  # 보낼 때마다 지금 시각으로 새로 만든다
@@ -995,7 +1378,8 @@ class MainWindow(QMainWindow):
     def _update_recording(self):
         secs = self.recorder.seconds
         bars = "▮" * max(1, round(self.recorder.level * 5))
-        self.mic_btn.setText(f"⏹ {int(secs) // 60}:{int(secs) % 60:02d} {bars:<5}")
+        self.mic_btn.setMaximumWidth(16777215)
+        style.set_icon(self.mic_btn, "stop", "danger_text", 14, f"{int(secs) // 60}:{int(secs) % 60:02d} {bars:<5}")
         if secs >= voice.MAX_SECONDS:
             self._stop_recording()
 
@@ -1003,7 +1387,7 @@ class MainWindow(QMainWindow):
         self.rec_timer.stop()
         audio = self.recorder.stop()
         self.mic_btn.setProperty("recording", False)
-        self.mic_btn.setText("…")
+        style.set_icon(self.mic_btn, "mic", "muted", 17, "…")
         self._restyle(self.mic_btn)
         self.transcribing = True
         self.status.setText("🎤 받아쓰는 중…" if self.transcriber.loaded else "🎤 음성 인식 모델 준비 중… (처음 한 번만)")
@@ -1045,7 +1429,8 @@ class MainWindow(QMainWindow):
 
     def _reset_mic(self):
         self.transcribing = False
-        self.mic_btn.setText("🎤")
+        style.set_icon(self.mic_btn, "mic", "muted", 17)
+        self.mic_btn.setMaximumWidth(34)
 
     @staticmethod
     def _restyle(w):
@@ -1081,7 +1466,7 @@ class MainWindow(QMainWindow):
             if w:
                 w.deleteLater()
         for a in self.attachments:
-            chip = QPushButton(f"📄 {a.name}  ({len(a.text):,}자)  ✕", objectName="chip")
+            chip = QPushButton(f"{a.name}  ·  {len(a.text):,}자   ✕", objectName="chip")
             chip.setToolTip("눌러서 첨부 취소")
             chip.clicked.connect(lambda _=False, n=a.name: self._remove_attachment(n))
             self.chips_row.addWidget(chip)

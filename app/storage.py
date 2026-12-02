@@ -31,6 +31,12 @@ DEFAULT_SETTINGS = {
     "tts_rate": 0,
     "web_enabled": True,
     "weather_place": "서울",
+    "user_nickname": "",   # 비서가 나를 부르는 이름
+    "assistant_name": "",  # 비서 애칭 (비어 있으면 '로컬 AI 비서')
+    "theme_mode": "light",       # light | dark
+    "theme_accent": "#2563eb",
+    "theme_font": "Malgun Gothic",
+    "theme_font_size": 14,
     "ui_mode": "full",  # full | mini — 마지막에 쓴 모드로 다시 연다
     "mini_geometry": None,
     "mini_collapsed": False,
