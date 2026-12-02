@@ -147,6 +147,18 @@ if (Test-Path $WhisperDir) {
     if (Ask "  지울까요?") { Remove-Path $WhisperDir "음성 인식 모델" } else { $Kept.Add("음성 인식 모델 ($WhisperDir)") }
 } else { Write-Host "  없어요." }
 
+# ---------------------------------------------------------------- 5-0. 윈도우 시작 시 자동 실행 등록
+$RunKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+$RunName = "LocalAIAssistant"
+if (Get-ItemProperty -Path $RunKey -Name $RunName -ErrorAction SilentlyContinue) {
+    Step "윈도우를 켜면 앱이 자동 실행되도록 등록되어 있어요"
+    if (Ask "  등록을 지울까요? (앱 폴더를 지운다면 꼭 지우세요)") {
+        if ($DryRun) { Write-Host "  [연습] 지울 예정: 레지스트리 $RunKey\$RunName" -ForegroundColor DarkYellow }
+        else { Remove-ItemProperty -Path $RunKey -Name $RunName; Write-Host "  지웠어요: 자동 실행 등록" -ForegroundColor Green }
+        $Done.Add("자동 실행 등록")
+    } else { $Kept.Add("자동 실행 등록") }
+}
+
 # ---------------------------------------------------------------- 5. 앱 폴더 (마지막)
 Step "5. 앱 폴더  ($AppDir, $(SizeText $AppDir))"
 Write-Host "  앱 코드와 Python 패키지예요. 이 스크립트도 이 폴더 안에 있어요."

@@ -42,12 +42,17 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSpinBox,
+    QSystemTrayIcon,
     QSplitter,
     QVBoxLayout,
     QWidget,
 )
 
-from . import agent, clock, files, memory, persona, style, tts, voice, web
+from datetime import datetime
+
+from . import agent, clock, files, memory, persona, routines, style, system, tts, voice, web
+from .routine_ui import RoutineDialog
+from . import notify_ui
 from . import calendar_store as cal
 from .calendar_ui import CalendarDialog
 from .mini_ui import MiniWindow
@@ -169,6 +174,28 @@ class ChatWorker(QThread):
             self.failed.emit(f"{type(e).__name__}: {e}")
             return
         self.done.emit("".join(parts))
+
+
+class RoutineWorker(QThread):
+    ready = Signal(object, str, bool)  # 반복 작업, 알릴 글, 테스트 실행인지
+
+    def __init__(self, r, db_path: Path, settings: dict, test: bool):
+        super().__init__()
+        self.r, self.db_path, self.settings, self.test = r, db_path, settings, test
+
+    def run(self):
+        weather_text = None
+        if self.r.content == "briefing" and self.r.weather and self.settings.get("web_enabled"):
+            try:
+                weather_text = web.weather("오늘 날씨", self.settings.get("weather_place") or "서울").text
+            except web.WebError:
+                weather_text = None
+        store = cal.CalendarStore(self.db_path)
+        try:
+            text = routines.compose(self.r, store, datetime.now(), self.settings.get("user_nickname", ""), weather_text)
+        finally:
+            store.close()
+        self.ready.emit(self.r, text, self.test)
 
 
 class TranscribeWorker(QThread):
@@ -544,6 +571,10 @@ class SettingsDialog(QDialog):
         self.web_enabled.setChecked(bool(settings.get("web_enabled", True)))
         self.weather_place = QLineEdit(settings.get("weather_place", "서울"))
         self.weather_place.setPlaceholderText("예: 서울, 부산, 제주")
+        self.close_to_tray = QCheckBox("창을 닫아도 트레이에서 계속 실행 (반복 알림을 받으려면 켜 두세요)")
+        self.close_to_tray.setChecked(bool(settings.get("close_to_tray")))
+        self.autostart = QCheckBox("윈도우를 켜면 앱 자동 실행")
+        self.autostart.setChecked(system.is_autostart())
         form.addRow("대화 모델", model_row)
         form.addRow("내 닉네임", self.user_nickname)
         form.addRow("비서 이름", self.assistant_name)
@@ -557,6 +588,8 @@ class SettingsDialog(QDialog):
         form.addRow("읽는 속도 (-10 ~ 10)", self.tts_rate)
         form.addRow("", self.web_enabled)
         form.addRow("날씨 기본 지역", self.weather_place)
+        form.addRow("", self.close_to_tray)
+        form.addRow("", self.autostart)
         form.addRow("Ollama 주소", self.host)
 
         tabs = QTabWidget()
@@ -692,6 +725,8 @@ class SettingsDialog(QDialog):
             "tts_rate": self.tts_rate.value(),
             "web_enabled": self.web_enabled.isChecked(),
             "weather_place": self.weather_place.text().strip() or "서울",
+            "close_to_tray": self.close_to_tray.isChecked(),
+            "autostart": self.autostart.isChecked(),
             "theme_mode": self._theme().mode,
             "theme_accent": self._theme().accent,
             "theme_font": self._theme().font,
@@ -762,6 +797,11 @@ class MainWindow(QMainWindow):
         self.speaking_bubble: Bubble | None = None
         self.calendar_dialog = None
         self.mini: MiniWindow | None = None
+        self.routine_store = routines.RoutineStore(storage.path)
+        self.routine_workers: list[RoutineWorker] = []
+        self.tray: QSystemTrayIcon | None = None
+        self.quitting = False
+        self._tray_hint_shown = False
         self.last_user_text = ""
         self.answer_bubble: Bubble | None = None
         self.answer_text = ""
@@ -805,6 +845,7 @@ class MainWindow(QMainWindow):
         sv.addWidget(self.conv_list, 1)
         for name, text, slot in (("calendar", "캘린더", self.open_calendar),
                                  ("memory", "나에 대한 기억", lambda: MemoryDialog(self.storage, self).exec()),
+                                 ("routine", "반복 작업", self.open_routines),
                                  ("settings", "설정", self.open_settings)):
             b = QPushButton(objectName="navBtn")
             style.set_icon(b, name, "sidebar_text", 16, "  " + text)
@@ -990,6 +1031,99 @@ class MainWindow(QMainWindow):
         self._mini_preview("💬 " + answer)
         return True
 
+    # ---- 트레이 (작업 표시줄 오른쪽 아래 아이콘) ----
+    def tray_available(self) -> bool:
+        return QSystemTrayIcon.isSystemTrayAvailable()
+
+    def _setup_tray(self):
+        if self.tray or not self.tray_available():
+            return
+        self.tray = QSystemTrayIcon(style.icon("chat", "accent", 32), self)
+        self.tray.setToolTip(persona.display_name(self.settings.get("assistant_name", "")))
+        menu = QMenu()
+        menu.addAction("열기", self._show_from_tray)
+        menu.addAction("반복 작업", self.open_routines)
+        menu.addSeparator()
+        menu.addAction("종료", self.quit_app)
+        self.tray.setContextMenu(menu)
+        self._tray_menu = menu
+        self.tray.activated.connect(
+            lambda reason: self._show_from_tray() if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick) else None)
+        self.tray.messageClicked.connect(self._open_routine_conversation)
+        self.tray.show()
+        # 창이 모두 숨어도(트레이 상주) 대화상자 하나 닫았다고 앱이 꺼지지 않게. 끌 때는 직접 quit
+        QApplication.instance().setQuitOnLastWindowClosed(False)
+
+    def _show_from_tray(self):
+        if self.settings.get("ui_mode") == "mini":
+            if self.mini and self.chat_panel.parent() is self.mini.body:
+                self.mini.show()
+                self.mini.raise_()
+                self.mini.activateWindow()
+            else:
+                self.enter_mini()
+        else:
+            self.showNormal()
+            self.raise_()
+            self.activateWindow()
+
+    def quit_app(self):
+        self.quitting = True
+        self.close()
+
+    # ---- 반복 작업 ----
+    def open_routines(self):
+        self._show_from_tray()
+        RoutineDialog(self.routine_store, self, self).exec()
+
+    def _check_routines(self):
+        now = datetime.now()
+        for r in self.routine_store.all():
+            if routines.is_due(r, now):
+                self.routine_store.mark_run(r.id, now.date())  # 두 번 알리지 않게 먼저 표시
+                self.run_routine(r)
+
+    def run_routine(self, r, test: bool = False):
+        w = RoutineWorker(r, self.storage.path, dict(self.settings), test)
+        w.ready.connect(self._deliver_routine)
+        w.finished.connect(lambda w=w: (self.routine_workers.remove(w) if w in self.routine_workers else None, w.deleteLater()))
+        self.routine_workers.append(w)
+        w.start()
+
+    def _routine_conversation(self) -> int:
+        """'🔔 반복 알림' 대화 (없으면 만든다)."""
+        cid = self.settings.get("routine_conv_id")
+        if not cid or not any(c["id"] == cid for c in self.storage.list_conversations()):
+            cid = self.storage.create_conversation("🔔 반복 알림")
+            self.settings["routine_conv_id"] = cid
+            self.storage.save_settings({"routine_conv_id": cid})
+        return cid
+
+    def _open_routine_conversation(self):
+        self._show_from_tray()
+        if not self.worker:
+            self.open_conversation(self._routine_conversation())
+
+    def _deliver_routine(self, r, text: str, test: bool):
+        conv = self._routine_conversation()
+        self.storage.add_message(conv, "assistant", text)
+        if self.conv_id == conv and not self.worker:
+            self.chat.add("assistant", text)
+        self.reload_conversations()
+        title = ("[미리보기] " if test else "") + r.name
+        summary = routines.summary_line(text)
+        if r.notify:
+            # 윈도우 기본 알림은 긴 글이 잘려서, 내용 전체를 보여주는 앱 자체 알림 카드를 띄운다
+            notify_ui.show_card(title, text, self._open_routine_conversation)
+        if r.popup:
+            self._show_from_tray()
+        if r.speak:
+            speaker = self._get_speaker()
+            if speaker:
+                speaker.speak(text)
+        self.status.setText(f"🔔 {title}")
+        self._mini_preview(f"🔔 {summary}")
+
     # ---- 미니 창 ----
     def toggle_mini(self):
         if self.mini and self.mini.isVisible():
@@ -1072,6 +1206,12 @@ class MainWindow(QMainWindow):
         self.weather_timer.timeout.connect(self._prefetch_weather)
         self.weather_timer.start()
         self._prefetch_weather()
+        self._setup_tray()
+        # 반복 작업: 30초마다 확인, 시작하고 몇 초 뒤 한 번 (창이 다 뜬 다음에)
+        self.routine_timer = QTimer(self, interval=30 * 1000)
+        self.routine_timer.timeout.connect(self._check_routines)
+        self.routine_timer.start()
+        QTimer.singleShot(4000, self._check_routines)
         self.reload_conversations()
         convs = self.storage.list_conversations()
         if convs:
@@ -1207,6 +1347,9 @@ class MainWindow(QMainWindow):
         dlg = SettingsDialog(self.settings, self, speaker.voice_names() if speaker else [], models, refresh)
         if dlg.exec():
             vals = dlg.values()
+            want_autostart = vals.pop("autostart")
+            if want_autostart != system.is_autostart() and not system.set_autostart(want_autostart):
+                QMessageBox.warning(self, "설정", "윈도우 시작 시 자동 실행 설정을 바꾸지 못했어요.")
             if vals.get("model") and vals["model"] != self.model_box.currentText():
                 self.model_box.setCurrentText(vals["model"])
                 self._warm_up()
@@ -1584,6 +1727,19 @@ class MainWindow(QMainWindow):
         self.model_box.setEnabled(not busy)
 
     def closeEvent(self, e):
+        if self.settings.get("close_to_tray") and self.tray and not self.quitting:
+            # 트레이에서 계속 실행: 창만 숨긴다 (반복 알림이 계속 오도록)
+            e.ignore()
+            if self.mini:
+                self._save_mini_geometry()
+                self.mini.hide()
+            self.hide()
+            if not self._tray_hint_shown:
+                self._tray_hint_shown = True
+                self.tray.showMessage(persona.display_name(self.settings.get("assistant_name", "")),
+                                      "트레이에서 계속 실행 중이에요. 완전히 끄려면 트레이 아이콘을 우클릭 → 종료.",
+                                      QSystemTrayIcon.Information, 5000)
+            return
         if self.mini:
             self._save_mini_geometry()
             self.mini.force_close()
@@ -1598,4 +1754,10 @@ class MainWindow(QMainWindow):
             self.speaker.stop()
         for w in list(self.stt_workers):
             w.wait(10000)
+        for w in list(self.routine_workers):
+            w.wait(10000)
+        notify_ui.close_all()
+        if self.tray:
+            self.tray.hide()
         super().closeEvent(e)
+        QApplication.quit()

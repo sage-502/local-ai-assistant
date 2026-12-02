@@ -37,6 +37,8 @@ DEFAULT_SETTINGS = {
     "theme_accent": "#2563eb",
     "theme_font": "Malgun Gothic",
     "theme_font_size": 14,
+    "close_to_tray": False,      # 창을 닫아도 트레이에서 계속 실행 (반복 알림용)
+    "routine_conv_id": None,     # '🔔 반복 알림' 대화 번호
     "ui_mode": "full",  # full | mini — 마지막에 쓴 모드로 다시 연다
     "mini_geometry": None,
     "mini_collapsed": False,

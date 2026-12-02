@@ -220,12 +220,12 @@ GLYPHS = {
     "add": "\uE710", "send": "\uE724", "stop": "\uE71A", "attach": "\uE723", "mic": "\uE720",
     "volume": "\uE767", "settings": "\uE713", "calendar": "\uE787", "memory": "\uEA80",
     "mini": "\uE73F", "full": "\uE740", "close": "\uE8BB", "up": "\uE70E", "down": "\uE70D",
-    "refresh": "\uE72C", "chat": "\uE8BD",
+    "refresh": "\uE72C", "chat": "\uE8BD", "routine": "\uE823",
 }
 FALLBACK = {  # 아이콘 글꼴이 없을 때 대신 쓸 글자
     "add": "+", "send": "➤", "stop": "■", "attach": "📎", "mic": "🎤", "volume": "🔊",
     "settings": "⚙", "calendar": "📅", "memory": "🧠", "mini": "🗗", "full": "⤢", "close": "✕",
-    "up": "▲", "down": "▼", "refresh": "↻", "chat": "💬",
+    "up": "▲", "down": "▼", "refresh": "↻", "chat": "💬", "routine": "⏰",
 }
 _icon_family: str | None = None
 _icon_checked = False
