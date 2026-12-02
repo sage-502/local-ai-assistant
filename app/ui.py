@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QColorDialog,
     QFontComboBox,
+    QKeySequenceEdit,
     QRadioButton,
     QTabWidget,
     QComboBox,
@@ -29,6 +30,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QInputDialog,
     QLabel,
@@ -48,9 +50,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
-from . import agent, clock, files, memory, persona, routines, style, system, tts, voice, web
+from . import agent, clock, files, hotkey, memory, persona, quick, reminders, routines, style, system, tts, voice, web
 from .routine_ui import RoutineDialog
 from . import notify_ui
 from . import calendar_store as cal
@@ -147,6 +149,11 @@ class ChatWorker(QThread):
     def run(self):
         parts: list[str] = []
         try:
+            if self.calendar_db and self.plan_message:
+                answer = reminders.handle(self.plan_message, self.calendar_db)  # 알림 예약·목록·취소 (모델 없이)
+                if answer:
+                    self._answer_now(answer)
+                    return
             if self.web_enabled and self.plan_message and web.wants_weather(self.plan_message):
                 self._answer_now(self._web())  # 날씨는 캘린더 판단 없이 바로
                 return
@@ -575,6 +582,12 @@ class SettingsDialog(QDialog):
         self.close_to_tray.setChecked(bool(settings.get("close_to_tray")))
         self.autostart = QCheckBox("윈도우를 켜면 앱 자동 실행")
         self.autostart.setChecked(system.is_autostart())
+        self.hotkey = QKeySequenceEdit(QKeySequence(settings.get("global_hotkey") or ""))
+        self.hotkey.setMaximumSequenceLength(1)
+        self.hotkey.setClearButtonEnabled(True)
+        self.hotkey.setToolTip("칸을 누르고 원하는 조합(Ctrl·Alt·Shift·Win + 키)을 누르세요. 지우면 꺼져요.")
+        self.clipboard_bar = QCheckBox("복사한 글이 있으면 요약·번역·다듬기 버튼 보여주기")
+        self.clipboard_bar.setChecked(bool(settings.get("clipboard_bar", True)))
         form.addRow("대화 모델", model_row)
         form.addRow("내 닉네임", self.user_nickname)
         form.addRow("비서 이름", self.assistant_name)
@@ -590,6 +603,8 @@ class SettingsDialog(QDialog):
         form.addRow("날씨 기본 지역", self.weather_place)
         form.addRow("", self.close_to_tray)
         form.addRow("", self.autostart)
+        form.addRow("비서 부르기 단축키", self.hotkey)
+        form.addRow("", self.clipboard_bar)
         form.addRow("Ollama 주소", self.host)
 
         tabs = QTabWidget()
@@ -727,6 +742,8 @@ class SettingsDialog(QDialog):
             "weather_place": self.weather_place.text().strip() or "서울",
             "close_to_tray": self.close_to_tray.isChecked(),
             "autostart": self.autostart.isChecked(),
+            "global_hotkey": self.hotkey.keySequence().toString(QKeySequence.PortableText),
+            "clipboard_bar": self.clipboard_bar.isChecked(),
             "theme_mode": self._theme().mode,
             "theme_accent": self._theme().accent,
             "theme_font": self._theme().font,
@@ -798,11 +815,18 @@ class MainWindow(QMainWindow):
         self.calendar_dialog = None
         self.mini: MiniWindow | None = None
         self.routine_store = routines.RoutineStore(storage.path)
+        self.reminder_store = reminders.ReminderStore(storage.path)
+        self.cal_store = cal.CalendarStore(storage.path)  # 일정 시작 전 알림 확인용 (메인 스레드 전용)
         self.routine_workers: list[RoutineWorker] = []
         self.tray: QSystemTrayIcon | None = None
         self.quitting = False
         self._tray_hint_shown = False
         self.last_user_text = ""
+        self.hotkey: hotkey.GlobalHotkey | None = None
+        self._quick = False          # 다음 send()가 복사한 글 빠른 작업인지
+        self._clip_text = ""         # 막대에 보여주는 복사한 글
+        self._clip_seen = ""         # 이미 보여줬거나 쓴 글 (같은 글을 또 권하지 않게)
+        self._clip_time = 0.0        # 클립보드가 마지막으로 바뀐 때
         self.answer_bubble: Bubble | None = None
         self.answer_text = ""
         self.thinking = False
@@ -845,7 +869,7 @@ class MainWindow(QMainWindow):
         sv.addWidget(self.conv_list, 1)
         for name, text, slot in (("calendar", "캘린더", self.open_calendar),
                                  ("memory", "나에 대한 기억", lambda: MemoryDialog(self.storage, self).exec()),
-                                 ("routine", "반복 작업", self.open_routines),
+                                 ("routine", "알림·반복 작업", self.open_routines),
                                  ("settings", "설정", self.open_settings)):
             b = QPushButton(objectName="navBtn")
             style.set_icon(b, name, "sidebar_text", 16, "  " + text)
@@ -899,6 +923,11 @@ class MainWindow(QMainWindow):
         self.chat = ChatView()
         self.chat.speak_requested.connect(self.toggle_speak)
         cp.addWidget(self.chat, 1)
+
+        self.clip_bar = self._build_clip_bar()
+        self.clip_wrap = QHBoxLayout()
+        self.clip_wrap.addWidget(self.clip_bar)
+        cp.addLayout(self.clip_wrap)
 
         self.chips = QWidget()
         self.chips_row = QHBoxLayout(self.chips)
@@ -971,6 +1000,47 @@ class MainWindow(QMainWindow):
         self.setAcceptDrops(True)
         self.setCentralWidget(split)
 
+    def _build_clip_bar(self) -> QFrame:
+        bar = QFrame(objectName="clipBar")
+        self.clip_grid = QGridLayout(bar)
+        self.clip_grid.setContentsMargins(12, 6, 6, 6)
+        self.clip_grid.setHorizontalSpacing(6)
+        self.clip_grid.setVerticalSpacing(4)
+        self.clip_label = QLabel(objectName="clipLabel")
+        self.clip_label.setMinimumWidth(60)
+        self.clip_btns = QWidget()
+        bh = QHBoxLayout(self.clip_btns)
+        bh.setContentsMargins(0, 0, 0, 0)
+        bh.setSpacing(6)
+        for key, (label, _) in quick.ACTIONS.items():
+            b = QPushButton(label, objectName="clipBtn")
+            b.setCursor(Qt.PointingHandCursor)
+            b.clicked.connect(lambda _=False, k=key: self.run_quick(k))
+            bh.addWidget(b)
+        bh.addStretch(1)
+        self.clip_close = QPushButton(objectName="iconBtn")
+        self.clip_close.setToolTip("닫기")
+        self.clip_close.setCursor(Qt.PointingHandCursor)
+        style.set_icon(self.clip_close, "close", "muted", 11)
+        self.clip_close.clicked.connect(self._dismiss_clip)
+        self._layout_clip_bar(mini=False)
+        bar.hide()
+        return bar
+
+    def _layout_clip_bar(self, mini: bool):
+        """넓으면 한 줄 [글 · 버튼들 · ✕], 미니 창처럼 좁으면 두 줄 (버튼은 아랫줄)."""
+        g = self.clip_grid
+        for w in (self.clip_label, self.clip_btns, self.clip_close):
+            g.removeWidget(w)
+        g.addWidget(self.clip_label, 0, 0)
+        if mini:
+            g.addWidget(self.clip_close, 0, 1)
+            g.addWidget(self.clip_btns, 1, 0, 1, 2)
+        else:
+            g.addWidget(self.clip_btns, 0, 1)
+            g.addWidget(self.clip_close, 0, 2)
+        g.setColumnStretch(0, 1)
+
     def _grow_input(self):
         """입력칸 높이를 글 줄 수에 맞춘다 (한 줄 34px ~ 최대 _input_max)."""
         doc = self.input.document()
@@ -1042,7 +1112,7 @@ class MainWindow(QMainWindow):
         self.tray.setToolTip(persona.display_name(self.settings.get("assistant_name", "")))
         menu = QMenu()
         menu.addAction("열기", self._show_from_tray)
-        menu.addAction("반복 작업", self.open_routines)
+        menu.addAction("알림·반복 작업", self.open_routines)
         menu.addSeparator()
         menu.addAction("종료", self.quit_app)
         self.tray.setContextMenu(menu)
@@ -1071,6 +1141,92 @@ class MainWindow(QMainWindow):
         self.quitting = True
         self.close()
 
+    # ---- 전역 단축키: 어디서든 비서 부르기 ----
+    def _setup_hotkey(self):
+        seq = (self.settings.get("global_hotkey") or "").strip()
+        if self.hotkey is None:
+            self.hotkey = hotkey.GlobalHotkey()
+            QApplication.instance().installNativeEventFilter(self.hotkey)
+            self.hotkey.activated.connect(self.summon)
+        if not seq:
+            self.hotkey.unregister()
+            return
+        if not self.hotkey.register(int(self.winId()), seq):
+            self.status.setText(f"⚠ 단축키 {seq}를 쓸 수 없어요 (다른 프로그램이 쓰는 중이거나 잘못된 조합). ⚙ 설정에서 바꿔 주세요.")
+
+    def summon(self):
+        """단축키: 숨어 있으면 앞으로 불러오고, 이미 앞에 있으면 치운다."""
+        active = QApplication.activeWindow()
+        if self.settings.get("ui_mode") == "mini":
+            if self.mini and self.mini.isVisible() and active is self.mini and not self.mini.collapsed:
+                self.mini.set_collapsed(True)
+                return
+            if not (self.mini and self.chat_panel.parent() is self.mini.body):
+                self.enter_mini()
+            self.mini.show()
+            self.mini.set_collapsed(False)
+            target = self.mini
+        else:
+            if self.isVisible() and active is self and not self.isMinimized():
+                self.showMinimized()
+                return
+            self.showNormal()
+            target = self
+        target.raise_()
+        target.activateWindow()
+        hotkey.bring_to_front(int(target.winId()))
+        self.input.setFocus()
+        # 방금(3분 안에) 복사한 글이 있으면 빠른 작업 막대를 보여준다
+        import time
+        if time.time() - self._clip_time < 180:
+            self._offer_clipboard()
+
+    # ---- 복사한 글 빠른 작업 ----
+    def _clipboard_text(self) -> str:
+        md = QApplication.clipboard().mimeData()
+        if md is None or not md.hasText() or md.hasUrls():
+            return ""
+        return md.text().strip()
+
+    def _windows_visible(self) -> bool:
+        return self.isVisible() or bool(self.mini and self.mini.isVisible())
+
+    def _on_clipboard_changed(self):
+        import time
+        self._clip_time = time.time()
+        if QApplication.applicationState() == Qt.ApplicationActive:
+            self._clip_seen = self._clipboard_text()  # 이 앱 안에서 복사한 건 권하지 않는다
+            return
+        if self._windows_visible():
+            self._offer_clipboard()
+
+    def _offer_clipboard(self):
+        if not self.settings.get("clipboard_bar", True) or self.worker:
+            return
+        text = self._clipboard_text()
+        if len(text) < quick.MIN_CHARS or text == self._clip_seen:
+            return
+        self._clip_text = text
+        self.clip_label.setText(f"📋 복사한 글 {len(text):,}자 · “{quick.preview(text, 30)}”")
+        self.clip_label.setToolTip(quick.preview(text, 300))
+        self.clip_bar.show()
+        self._mini_preview("📋 복사한 글: " + quick.preview(text, 30))
+
+    def _dismiss_clip(self):
+        self._clip_seen = self._clip_text
+        self.clip_bar.hide()
+
+    def run_quick(self, key: str):
+        if self.worker or not self._clip_text:
+            return
+        text = self._clip_text
+        self._dismiss_clip()
+        self.attachments = [quick.attachment(text)]
+        self._render_chips()
+        self.input.setPlainText(quick.instruction(key, text))
+        self._quick = (key, text)
+        self.send()
+
     # ---- 반복 작업 ----
     def open_routines(self):
         self._show_from_tray()
@@ -1082,6 +1238,50 @@ class MainWindow(QMainWindow):
             if routines.is_due(r, now):
                 self.routine_store.mark_run(r.id, now.date())  # 두 번 알리지 않게 먼저 표시
                 self.run_routine(r)
+        self._check_reminders(now)
+
+    # ---- 한 번만 울리는 알림 · 일정 시작 전 알림 ----
+    def _check_reminders(self, now: datetime | None = None):
+        now = now or datetime.now()
+        for r in self.reminder_store.due(now):
+            self.reminder_store.mark_done(r["id"])  # 두 번 알리지 않게 먼저 표시
+            due = datetime.fromtimestamp(r["due_at"])
+            late = now - due > timedelta(minutes=2)
+            text = f"⏰ **{r['text']}**"
+            if late:  # 앱이 꺼져 있어서 제때 못 알린 것
+                text += f"\n\n(원래 {reminders.when_text(due, now)}에 알려드릴 알림이었어요. 앱이 꺼져 있어서 늦었어요.)"
+            self._alert("⏰ 알림", text, snooze_text=r["text"])
+        minutes = int(self.settings.get("event_alert_minutes") or 0)
+        for key, e, start in reminders.due_event_alerts(self.cal_store, self.reminder_store, minutes, now):
+            self.reminder_store.mark_alerted(key)
+            self._alert("📅 곧 일정", reminders.event_alert_text(e, start, now))
+
+    def _snooze(self, text: str, minutes: int = 5):
+        due = datetime.now().replace(microsecond=0) + timedelta(minutes=minutes)
+        self.reminder_store.add(text, due)
+        self.status.setText(f"⏰ {minutes}분 뒤에 다시 알려드릴게요")
+
+    def _alert(self, title: str, text: str, snooze_text: str | None = None):
+        """알림 카드 + 소리 + '🔔 반복 알림' 대화에 기록."""
+        conv = self._routine_conversation()
+        self.storage.add_message(conv, "assistant", text)
+        if self.conv_id == conv and not self.worker:
+            self.chat.add("assistant", text)
+        self.reload_conversations()
+        extra = ("5분 뒤 다시", lambda t=snooze_text: self._snooze(t)) if snooze_text else None
+        notify_ui.show_card(title, text, self._open_routine_conversation, extra=extra)
+        try:
+            import winsound
+            winsound.MessageBeep(winsound.MB_ICONASTERISK)
+        except Exception:
+            pass
+        if self.settings.get("auto_tts"):
+            speaker = self._get_speaker()
+            if speaker:
+                speaker.speak(text)
+        summary = routines.summary_line(text, 60)
+        self.status.setText(summary)
+        self._mini_preview(summary)
 
     def run_routine(self, r, test: bool = False):
         w = RoutineWorker(r, self.storage.path, dict(self.settings), test)
@@ -1143,6 +1343,9 @@ class MainWindow(QMainWindow):
             self.bottom_row.setContentsMargins(24, 8, 24, 18)
             self.composer.setMaximumWidth(ChatView.COLUMN - 48)  # 말풍선 기둥과 폭을 맞춘다
         self.chips_row.setContentsMargins(*((8, 4, 8, 0) if mini else (24, 6, 24, 0)))
+        self.clip_wrap.setContentsMargins(*((8, 4, 8, 0) if mini else (24, 6, 24, 0)))
+        self.clip_bar.setMaximumWidth(16777215 if mini else ChatView.COLUMN - 48)
+        self._layout_clip_bar(mini)
 
     def enter_mini(self):
         if self.mini is None:
@@ -1207,8 +1410,12 @@ class MainWindow(QMainWindow):
         self.weather_timer.start()
         self._prefetch_weather()
         self._setup_tray()
-        # 반복 작업: 30초마다 확인, 시작하고 몇 초 뒤 한 번 (창이 다 뜬 다음에)
-        self.routine_timer = QTimer(self, interval=30 * 1000)
+        self._setup_hotkey()
+        clip = QApplication.clipboard()
+        self._clip_seen = self._clipboard_text()  # 앱을 켜기 전에 복사해 둔 글은 권하지 않는다
+        clip.dataChanged.connect(self._on_clipboard_changed)
+        # 반복 작업·알림: 10초마다 확인, 시작하고 몇 초 뒤 한 번 (창이 다 뜬 다음에)
+        self.routine_timer = QTimer(self, interval=10 * 1000)
         self.routine_timer.timeout.connect(self._check_routines)
         self.routine_timer.start()
         QTimer.singleShot(4000, self._check_routines)
@@ -1360,6 +1567,9 @@ class MainWindow(QMainWindow):
             self._prefetch_weather()  # 기본 지역이 바뀌었을 수 있어서
             self._apply_names()
             self._apply_tts_settings()
+            self._setup_hotkey()
+            if not self.settings.get("clipboard_bar", True):
+                self.clip_bar.hide()
             self.apply_theme()
 
     # ---- 채팅 ----
@@ -1375,10 +1585,13 @@ class MainWindow(QMainWindow):
         attached = self.attachments
         question = typed or "이 파일의 내용을 핵심만 요약해줘."
         text = files.compose_message(question, attached)
+        quick_job, self._quick = self._quick, False
 
         if self.conv_id is None:
             self.chat.clear()
             title = typed.replace("\n", " ") if typed else attached[0].name
+            if quick_job:
+                title = f"📋 {quick.ACTIONS[quick_job[0]][0]}: {quick.preview(quick_job[1], 20)}"
             self.conv_id = self.storage.create_conversation(title[:30] + ("…" if len(title) > 30 else ""))
             self._update_title()
         self.storage.add_message(self.conv_id, "user", text)
@@ -1405,7 +1618,7 @@ class MainWindow(QMainWindow):
                 "\n\n사용자 메시지 안의 <<<첨부 파일: 이름>>> 부터 <<<첨부 파일 끝>>> 까지는 "
                 "사용자가 첨부한 파일의 실제 내용입니다. 그 내용을 근거로 답하세요."
             )
-        self.last_user_text = typed  # 기억은 파일 내용이 아니라 사용자가 직접 쓴 말에서만 뽑는다
+        self.last_user_text = "" if quick_job else typed  # 기억은 파일 내용이 아니라 사용자가 직접 쓴 말에서만 뽑는다
         messages = [{"role": "system", "content": system}] + history
 
         self.answer_text = ""
@@ -1417,7 +1630,8 @@ class MainWindow(QMainWindow):
         self._mini_preview("답하는 중…")
         options = {"temperature": self.settings["temperature"], "num_ctx": int(self.settings["num_ctx"])}
         self.worker = ChatWorker(self.client, model, messages, options, bool(self.settings["think"]),
-                                 calendar_db=self.storage.path, plan_message=typed,
+                                 calendar_db=None if quick_job else self.storage.path,
+                                 plan_message="" if quick_job else typed,
                                  web_enabled=bool(self.settings.get("web_enabled")),
                                  weather_place=self.settings.get("weather_place") or "서울")
         self.worker.calendar_changed.connect(self._on_calendar_changed)
@@ -1757,6 +1971,8 @@ class MainWindow(QMainWindow):
         for w in list(self.routine_workers):
             w.wait(10000)
         notify_ui.close_all()
+        if self.hotkey:
+            self.hotkey.unregister()
         if self.tray:
             self.tray.hide()
         super().closeEvent(e)

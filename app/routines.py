@@ -47,7 +47,8 @@ class Routine:
             return "평일"
         if self.days == "0000011":
             return "주말"
-        return "·".join(WEEKDAYS[i] for i, c in enumerate(self.days) if c == "1") or "요일 없음"
+        picked = "·".join(WEEKDAYS[i] for i, c in enumerate(self.days) if c == "1")
+        return f"매주 {picked}" if picked else "요일 없음"
 
     def when_text(self) -> str:
         h, m = map(int, self.time.split(":"))

@@ -55,7 +55,8 @@ QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
 class NotifyCard(QWidget):
     open_requested = Signal()
 
-    def __init__(self, title: str, text: str, open_label: str = "대화에서 보기"):
+    def __init__(self, title: str, text: str, open_label: str = "대화에서 보기", extra=None):
+        """extra: (버튼 글, 눌렀을 때 할 일) — 예: ("5분 뒤 다시", 다시 알리기)"""
         flags = Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint  # Tool: 작업 표시줄에 안 뜸
         super().__init__(None, flags)
         self.setAttribute(Qt.WA_TranslucentBackground)
@@ -129,6 +130,12 @@ class NotifyCard(QWidget):
         open_btn.setCursor(Qt.PointingHandCursor)
         open_btn.clicked.connect(self._open)
         btns.addWidget(later)
+        if extra:
+            label, fn = extra
+            extra_btn = QPushButton(label, objectName="cardSecondary")
+            extra_btn.setCursor(Qt.PointingHandCursor)
+            extra_btn.clicked.connect(lambda: (fn(), self.dismiss()))
+            btns.addWidget(extra_btn)
         btns.addWidget(open_btn)
         v.addLayout(btns)
 
@@ -163,8 +170,8 @@ class NotifyCard(QWidget):
         self.close()
 
 
-def show_card(title: str, text: str, on_open=None) -> NotifyCard:
-    card = NotifyCard(title, text)
+def show_card(title: str, text: str, on_open=None, extra=None) -> NotifyCard:
+    card = NotifyCard(title, text, extra=extra)
     if on_open:
         card.open_requested.connect(on_open)
     card.popup()

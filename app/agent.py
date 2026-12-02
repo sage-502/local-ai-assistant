@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+from datetime import date
 import re
 
 from . import calendar_store as cal
@@ -63,10 +64,12 @@ PLAN_PROMPT = """너는 사용자의 캘린더를 관리하는 프로그램의 �
 - 사용자가 말하지 않은 날짜·시각은 넣지 않는다.
 - 수정·삭제·완료는 [캘린더]의 #번호를 id로 쓴다. 해당 항목이 없거나 애매하면 작업을 만들지 않는다.
 - '이번 주'는 이번 주 월~일, '다음 주'는 다음 주 월~일이다. [날짜표]를 보라.
+- '매주', '매달', '매일', '매년' 같은 반복 일정도 add_event 하나로 만든다 (반복은 프로그램이 처리). date는 처음 열리는 날.
 - 캘린더와 관계없는 메시지(인사, 일반 질문, 잡담)는 작업이 없다.
 
 예시 (오늘이 2026-03-02(월), 캘린더에 "#903 3/6(금) 14:00 치과", 할 일 "#905 보고서 쓰기"가 있을 때. 실제 번호는 [캘린더]에서 찾아라):
 - "목요일 저녁 7시에 민지랑 저녁 약속" → add_event, title "민지와 저녁 약속", date "2026-03-05", time "19:00"
+- "매주 수요일 오후 2시에 영어 수업" → add_event, title "영어 수업", date "2026-03-04", time "14:00"
 - "치과 4시로 미뤄줘" → update_event, id 903, time "16:00"
 - "보고서 다 썼어" → update_todo, id 905, done "true"
 - (할 일 "#908 우유 사기"가 있을 때) "우유 샀어" → update_todo, id 908, done "true"
@@ -89,10 +92,10 @@ PLAN_PROMPT = """너는 사용자의 캘린더를 관리하는 프로그램의 �
 
 JSON으로만 답하라."""
 
-ACTION_LINE_RE = re.compile(r"^> (📅|✅|⚠|🌐).*$", re.M)
+ACTION_LINE_RE = re.compile(r"^> (📅|✅|⚠|🌐|⏰).*$", re.M)
 # 메시지에 날짜·시각을 말한 흔적이 없으면 모델이 넣은 날짜·시각은 지어낸 것으로 본다
 DATE_HINT_RE = re.compile(
-    r"\d+\s*(?:월|일)|\d+\s*[/.-]\s*\d+|요일|오늘|내일|모레|글피|이번\s?주|다음\s?주|다다음\s?주|주말|까지|마감|월말|연말|올해|내년|이번\s?달|다음\s?달"
+    r"\d+\s*(?:월|일)|\d+\s*[/.-]\s*\d+|요일|매일|매주|매달|매월|매년|오늘|내일|모레|글피|이번\s?주|다음\s?주|다다음\s?주|주말|까지|마감|월말|연말|올해|내년|이번\s?달|다음\s?달"
 )
 TIME_HINT_RE = re.compile(r"\d\s*시|\d{1,2}:\d{2}|정오|자정|아침|점심|저녁|밤|새벽|오전|오후|반에|[한두세네]\s?시")
 # 캘린더 이야기일 수 있는 메시지 (넓게 잡는다). 여기 안 걸리면 판단 단계를 건너뛴다.
@@ -160,6 +163,61 @@ def quick_read(message: str) -> list[dict] | None:
     return acts or None
 
 
+REPEAT_RE = re.compile(r"매일|날마다|매주|주마다|매달|매월|달마다|매년|해마다")
+ONE_DAY_RE = re.compile(r"(\d{1,2})\s*월\s*(\d{1,2})\s*일")
+ALL_RE = re.compile(r"전부|모두|전체|싹|통째|반복|매주|매달|매월|매일|매년|앞으로")
+
+
+def detect_repeat(message: str) -> str:
+    m = REPEAT_RE.search(message)
+    if not m:
+        return ""
+    w = m.group(0)
+    if w in ("매일", "날마다"):
+        return "daily"
+    if w in ("매주", "주마다"):
+        return "weekly"
+    if w in ("매년", "해마다"):
+        return "yearly"
+    return "monthly"
+
+
+def _one_day(message: str) -> str | None:
+    """메시지가 가리키는 하루 ('오늘', '다음 주 화요일', '12월 8일'). 없거나 기간이면 None."""
+    rng = clock.phrase_range(message)
+    if rng and rng[0] == rng[1]:
+        return rng[0]
+    m = ONE_DAY_RE.search(message)
+    if m:
+        today = clock.datetime.now().date()
+        try:
+            d = today.replace(month=int(m.group(1)), day=int(m.group(2)))
+        except ValueError:
+            return None
+        return d.isoformat()
+    return None
+
+
+def _repeat_start(message: str, repeat: str, model_date: str) -> str:
+    """반복 일정의 처음 날짜. 요일·날짜를 말했으면 코드가 계산한다 (모델이 자주 틀려서)."""
+    today = clock.datetime.now().date()
+    if repeat == "weekly":
+        rng = clock.phrase_range(message)
+        if rng and rng[0] == rng[1]:
+            return rng[0]
+    if repeat == "monthly":
+        m = re.search(r"(?<![월\d])(\d{1,2})\s*일", message)
+        if m and 1 <= int(m.group(1)) <= 31:
+            day = int(m.group(1))
+            for k in range(0, 3):  # 이번 달에 그날이 없으면 다음 달
+                mm = today.month - 1 + k
+                try:
+                    return today.replace(year=today.year + mm // 12, month=mm % 12 + 1, day=day).isoformat()
+                except ValueError:
+                    continue
+    return model_date or today.isoformat()
+
+
 def might_be_calendar(message: str) -> bool:
     return bool(CAL_HINT_RE.search(message))
 
@@ -189,7 +247,11 @@ def _normalize(raw: dict, message: str) -> dict | None:
         if rng and rng[0] == rng[1]:
             date = rng[0]
     if op == "add_event":
-        return {"op": op, "title": title, "date": date, "time": time_}
+        repeat = detect_repeat(message)
+        if repeat:
+            date = _repeat_start(message, repeat, date)
+            title = REPEAT_RE.sub("", title).strip() or title
+        return {"op": op, "title": title, "date": date, "time": time_, "repeat": repeat}
     if op == "add_todo":
         return {"op": op, "title": title, "due_date": date}
     if op in ("delete_event", "delete_todo"):
@@ -283,8 +345,8 @@ def _resolve_id(store: cal.CalendarStore, a: dict, message: str) -> int | None:
                                      (today + clock.timedelta(days=366)).isoformat())
     else:
         items = store.todos()
-    hits = [x for x in items if _related(x["title"], message)]
-    return hits[0]["id"] if len(hits) == 1 else None
+    hits = {x["id"] for x in items if _related(x["title"], message)}
+    return hits.pop() if len(hits) == 1 else None
 
 
 def _skip_reason(store: cal.CalendarStore, a: dict) -> str | None:
@@ -326,10 +388,25 @@ def _show_events(store: cal.CalendarStore, a: dict) -> str:
     head = f"'{kw}' 일정이에요:" if kw else f"{span} 일정이에요:"
     if not found:
         return f"'{kw}' 일정은 찾지 못했어요." if kw else f"{span}에는 일정이 없어요."
-    lines = []
-    for e in found[:30]:
+    span = (date.fromisoformat(end) - date.fromisoformat(start)).days
+    today = clock.datetime.now().date().isoformat()
+    lines, shown = [], set()
+    for e in found:
         t = (" " + e["time"] + (f"~{e['end_time']}" if e.get("end_time") else "")) if e.get("time") else ""
-        lines.append(f"- {cal.fmt_date(e['date'])}{t} {e['title']}" + (f" ({e['note']})" if e.get("note") else ""))
+        note = f" ({e['note']})" if e.get("note") else ""
+        # 몇 주·몇 달치를 다 늘어놓지 않고 반복 일정은 한 줄로 (매일 반복은 사흘 넘는 기간부터)
+        if e.get("repeat") and (span > 31 or (e["repeat"] == "daily" and span > 2)):
+            if e["id"] in shown:
+                continue
+            shown.add(e["id"])
+            nxt = next((x["date"] for x in found if x["id"] == e["id"] and x["date"] >= today), None)
+            lines.append(f"- 🔁 {cal.repeat_label(e)}{t} {e['title']}{note}"
+                         + (f" — 다음: {cal.fmt_date(nxt)}" if nxt else ""))
+        else:
+            rep = " 🔁" if e.get("repeat") else ""
+            lines.append(f"- {cal.fmt_date(e['date'])}{t} {e['title']}{rep}{note}")
+        if len(lines) >= 30:
+            break
     return head + "\n" + "\n".join(lines)
 
 
@@ -384,6 +461,14 @@ def apply(store: cal.CalendarStore, actions: list[dict], message: str = "") -> t
             if reason.startswith("이미 있는"):
                 views.append(f"'{a.get('title')}'은(는) 이미 {'일정' if a['op'] == 'add_event' else '할 일'}에 있어서 다시 넣지 않았어요.")
             continue
+        if a["op"] == "delete_event" and message:
+            try:
+                ev = store.get_event(a["id"])
+            except cal.CalendarError:
+                ev = None
+            day = _one_day(message)
+            if ev and ev.get("repeat") and day and not ALL_RE.search(message):
+                a = {"op": "skip_occurrence", "id": a["id"], "date": day}
         op = a.pop("op")
         result, summary = cal.run_tool(store, op, a)
         if summary:

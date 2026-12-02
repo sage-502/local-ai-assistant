@@ -16,6 +16,8 @@ from pathlib import Path
 from .clock import WEEKDAYS
 
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+REPEATS = {"": "반복 안 함", "daily": "매일", "weekly": "매주", "monthly": "매월", "yearly": "매년"}
+MAX_OCCURRENCES = 800  # 한 번에 펼칠 반복 일정 수 상한 (아주 긴 기간을 물어도 느려지지 않게)
 TIME_RE = re.compile(r"^\d{1,2}:\d{2}$")
 
 
@@ -57,12 +59,78 @@ def fmt_date(d: str) -> str:
     return f"{x.month}/{x.day}({WEEKDAYS[x.weekday()]})"
 
 
+def repeat_label(e: dict) -> str:
+    """'매주 화', '매월 25일', '매년 3/5', '매일' (반복이 아니면 빈 문자열)."""
+    r = e.get("repeat") or ""
+    if not r:
+        return ""
+    d = date.fromisoformat(e.get("base_date") or e["date"])
+    label = {"daily": "매일", "weekly": f"매주 {WEEKDAYS[d.weekday()]}", "monthly": f"매월 {d.day}일",
+             "yearly": f"매년 {d.month}/{d.day}"}.get(r, "")
+    if e.get("repeat_until"):
+        label += f", {fmt_date(e['repeat_until'])}까지"
+    return label
+
+
 def fmt_event(e: dict) -> str:
     t = ""
     if e.get("time"):
         t = " " + e["time"] + (f"~{e['end_time']}" if e.get("end_time") else "")
     note = f" — {e['note']}" if e.get("note") else ""
-    return f"#{e['id']} {fmt_date(e['date'])}{t} {e['title']}{note}"
+    rep = f" [{repeat_label(e)}]" if e.get("repeat") else ""
+    return f"#{e['id']} {fmt_date(e['date'])}{t} {e['title']}{rep}{note}"
+
+
+def _add_months(d: date, n: int) -> date | None:
+    m = d.month - 1 + n
+    y, m = d.year + m // 12, m % 12 + 1
+    try:
+        return d.replace(year=y, month=m)
+    except ValueError:  # 31일이 없는 달 등은 건너뛴다
+        return None
+
+
+def occurrences(e: dict, start: str, end: str) -> list[str]:
+    """반복 일정 e가 start~end 안에서 열리는 날짜들 (ISO). 빠진 날(skip_dates)은 뺀다."""
+    first = date.fromisoformat(e["date"])
+    lo, hi = date.fromisoformat(start), date.fromisoformat(end)
+    if e.get("repeat_until"):
+        hi = min(hi, date.fromisoformat(e["repeat_until"]))
+    skips = set(filter(None, (e.get("skip_dates") or "").split(",")))
+    out: list[str] = []
+    r = e.get("repeat")
+    if hi < first or hi < lo:
+        return out
+    if r == "daily":
+        d = max(first, lo)
+        step = timedelta(days=1)
+    elif r == "weekly":
+        d = first if lo <= first else first + timedelta(days=((lo - first).days + 6) // 7 * 7)
+        step = timedelta(days=7)
+    else:
+        step = None
+    if step:
+        while d <= hi and len(out) < MAX_OCCURRENCES:
+            if d.isoformat() not in skips:
+                out.append(d.isoformat())
+            d += step
+        return out
+    months = 1 if r == "monthly" else 12
+    n = 0
+    if lo > first:  # 앞부분 건너뛰기
+        n = max(0, ((lo.year - first.year) * 12 + lo.month - first.month) // months - 1)
+    while len(out) < MAX_OCCURRENCES:
+        d = _add_months(first, n * months)
+        n += 1
+        if d is None:
+            if n > 2400:
+                break
+            continue
+        if d > hi:
+            break
+        if d >= lo and d.isoformat() not in skips:
+            out.append(d.isoformat())
+    return out
 
 
 def fmt_todo(t: dict) -> str:
@@ -99,6 +167,12 @@ class CalendarStore:
             );
             """
         )
+        # 반복 일정 칸 (예전 DB에는 없어서 추가)
+        cols = {r["name"] for r in self.db.execute("PRAGMA table_info(events)")}
+        for col, ddl in (("repeat", "TEXT NOT NULL DEFAULT ''"), ("repeat_until", "TEXT"),
+                         ("skip_dates", "TEXT NOT NULL DEFAULT ''")):
+            if col not in cols:
+                self.db.execute(f"ALTER TABLE events ADD COLUMN {col} {ddl}")
         # 예전에 날짜 없이 만든 할 일은 만든 날짜로 옮긴다
         self.db.execute(
             "UPDATE todos SET due_date = date(created_at, 'unixepoch', 'localtime') WHERE due_date IS NULL"
@@ -109,14 +183,19 @@ class CalendarStore:
         self.db.close()
 
     # ---- 일정 ----
-    def add_event(self, title: str, date: str, time: str | None = None, end_time: str | None = None, note: str = "") -> dict:
+    def add_event(self, title: str, date: str, time: str | None = None, end_time: str | None = None, note: str = "",
+                  repeat: str = "", repeat_until: str | None = None) -> dict:
         title = (title or "").strip()
         if not title:
             raise CalendarError("일정 제목이 필요해요.")
         d, t, et = _check_date(date), _check_time(time), _check_time(end_time, "end_time")
+        rep = _check_repeat(repeat)
+        until = _check_date(repeat_until, "repeat_until", required=False) if rep else None
+        if until and until < d:
+            raise CalendarError("반복 끝나는 날이 시작 날짜보다 빨라요.")
         cur = self.db.execute(
-            "INSERT INTO events(title, date, time, end_time, note, created_at) VALUES(?,?,?,?,?,?)",
-            (title, d, t, et, (note or "").strip(), time_now()),
+            "INSERT INTO events(title, date, time, end_time, note, created_at, repeat, repeat_until) VALUES(?,?,?,?,?,?,?,?)",
+            (title, d, t, et, (note or "").strip(), time_now(), rep, until),
         )
         self.db.commit()
         return self.get_event(cur.lastrowid)
@@ -141,12 +220,35 @@ class CalendarStore:
             e["end_time"] = _check_time(fields["end_time"], "end_time")
         if fields.get("note") is not None:
             e["note"] = str(fields["note"]).strip()
+        if fields.get("repeat") is not None:
+            e["repeat"] = _check_repeat(fields["repeat"])
+        if "repeat_until" in fields and fields["repeat_until"] is not None:
+            e["repeat_until"] = _check_date(fields["repeat_until"], "repeat_until", required=False)  # ""면 끝 없음
+        if not e["repeat"]:
+            e["repeat_until"], e["skip_dates"] = None, ""
+        if e["repeat_until"] and e["repeat_until"] < e["date"]:
+            raise CalendarError("반복 끝나는 날이 시작 날짜보다 빨라요.")
         self.db.execute(
-            "UPDATE events SET title=?, date=?, time=?, end_time=?, note=? WHERE id=?",
-            (e["title"], e["date"], e["time"], e["end_time"], e["note"], e["id"]),
+            "UPDATE events SET title=?, date=?, time=?, end_time=?, note=?, repeat=?, repeat_until=?, skip_dates=? WHERE id=?",
+            (e["title"], e["date"], e["time"], e["end_time"], e["note"], e["repeat"], e["repeat_until"],
+             e["skip_dates"], e["id"]),
         )
         self.db.commit()
         return e
+
+    def skip_occurrence(self, event_id: int, day: str) -> dict:
+        """반복 일정에서 그날 하루만 뺀다."""
+        e = self.get_event(event_id)
+        day = _check_date(day)
+        if not e["repeat"]:
+            raise CalendarError("반복 일정이 아니에요.")
+        if day not in occurrences(e, day, day):
+            raise CalendarError(f"{fmt_date(day)}에는 그 일정이 없어요.")
+        skips = [x for x in (e["skip_dates"] or "").split(",") if x] + [day]
+        e["skip_dates"] = ",".join(sorted(set(skips)))
+        self.db.execute("UPDATE events SET skip_dates=? WHERE id=?", (e["skip_dates"], e["id"]))
+        self.db.commit()
+        return dict(e, date=day, base_date=e["date"])
 
     def delete_event(self, event_id: int) -> dict:
         e = self.get_event(event_id)
@@ -155,17 +257,32 @@ class CalendarStore:
         return e
 
     def events_between(self, start: str, end: str, keyword: str | None = None) -> list[dict]:
-        sql = "SELECT * FROM events WHERE date BETWEEN ? AND ?"
-        args: list = [start, end]
+        """기간 안의 일정. 반복 일정은 열리는 날마다 한 줄씩 (date=그날, base_date=처음 날짜)."""
+        kw, args_kw = "", []
         if keyword:
-            sql += " AND (title LIKE ? OR note LIKE ?)"
-            args += [f"%{keyword}%", f"%{keyword}%"]
-        sql += " ORDER BY date, COALESCE(time, '99:99'), id"
-        return [dict(r) for r in self.db.execute(sql, args)]
+            kw = " AND (title LIKE ? OR note LIKE ?)"
+            args_kw = [f"%{keyword}%", f"%{keyword}%"]
+        out = [dict(r) for r in self.db.execute(
+            "SELECT * FROM events WHERE repeat = '' AND date BETWEEN ? AND ?" + kw, [start, end] + args_kw)]
+        rows = self.db.execute(
+            "SELECT * FROM events WHERE repeat != '' AND date <= ? AND (repeat_until IS NULL OR repeat_until >= ?)" + kw,
+            [end, start] + args_kw)
+        for r in rows:
+            e = dict(r)
+            for d in occurrences(e, start, end):
+                out.append(dict(e, date=d, base_date=e["date"]))
+        out.sort(key=lambda e: (e["date"], e["time"] or "99:99", e["id"]))
+        return out
+
+    def recurring(self) -> list[dict]:
+        """끝나지 않은 반복 일정 (시작 순)."""
+        today = date.today().isoformat()
+        return [dict(r) for r in self.db.execute(
+            "SELECT * FROM events WHERE repeat != '' AND (repeat_until IS NULL OR repeat_until >= ?) "
+            "ORDER BY date, COALESCE(time, '99:99'), id", (today,))]
 
     def event_dates(self, start: str, end: str) -> set[str]:
-        rows = self.db.execute("SELECT DISTINCT date FROM events WHERE date BETWEEN ? AND ?", (start, end))
-        return {r["date"] for r in rows}
+        return {e["date"] for e in self.events_between(start, end)}
 
     # ---- 할 일 ----
     def add_todo(self, title: str, due_date: str | None = None, note: str = "") -> dict:
@@ -232,9 +349,13 @@ class CalendarStore:
     # ---- 시스템 프롬프트용 요약 ----
     def snapshot(self, today: date | None = None, limit: int = 40) -> str:
         today = today or date.today()
-        past = self.events_between((today - timedelta(days=30)).isoformat(),
-                                   (today - timedelta(days=1)).isoformat())[-15:]
-        events = self.events_between(today.isoformat(), (today + timedelta(days=366)).isoformat())[:limit]
+        past = [e for e in self.events_between((today - timedelta(days=30)).isoformat(),
+                                               (today - timedelta(days=1)).isoformat()) if not e.get("repeat")][-15:]
+        events = [e for e in self.events_between(today.isoformat(), (today + timedelta(days=366)).isoformat())
+                  if not e.get("repeat")][:limit]
+        week = [e for e in self.events_between(today.isoformat(), (today + timedelta(days=6)).isoformat())
+                if e.get("repeat")]
+        series = self.recurring()
         todos = self.todos()[:limit]
         lines = ["[캘린더 — 사용자의 실제 일정 (#번호는 수정·삭제할 때 쓰는 번호)]"]
         lines.append("지난 30일 일정:")
@@ -242,9 +363,21 @@ class CalendarStore:
         more = " — 더 있을 수 있음" if len(events) >= limit else ""
         lines.append(f"오늘부터 앞으로의 일정 (가까운 순 최대 {limit}개{more}):")
         lines += [f"- {fmt_event(e)}" for e in events] or ["- (없음)"]
+        if series:
+            lines.append("반복 일정 (#번호는 반복 전체, 날짜는 처음 날짜):")
+            lines += [f"- {fmt_event(e)}" for e in series[:limit]]
+            lines.append("앞으로 7일 안에 열리는 반복 일정:")
+            lines += [f"- {fmt_event(e)}" for e in week[:limit]] or ["- (없음)"]
         lines.append("남은(안 끝낸) 할 일 — 괄호는 그 할 일의 날짜:")
         lines += [f"- {fmt_todo(t)}" for t in todos] or ["- (없음)"]
         return "\n".join(lines)
+
+
+def _check_repeat(r: str | None) -> str:
+    r = (r or "").strip()
+    if r not in REPEATS:
+        raise CalendarError(f"반복 방식이 잘못됐어요: {r!r}")
+    return r
 
 
 def time_now() -> float:
@@ -261,7 +394,8 @@ def run_tool(store: CalendarStore, name: str, args: dict) -> tuple[dict, str | N
     a = _clean_args(args)
     try:
         if name == "add_event":
-            e = store.add_event(a.get("title", ""), a.get("date", ""), a.get("time"), a.get("end_time"), a.get("note", ""))
+            e = store.add_event(a.get("title", ""), a.get("date", ""), a.get("time"), a.get("end_time"), a.get("note", ""),
+                                a.get("repeat", ""), a.get("repeat_until"))
             return {"ok": True, "event": fmt_event(e)}, f"📅 일정 추가: {fmt_event(e)}"
         if name == "update_event":
             e = store.update_event(a.pop("id"), **a)
@@ -269,6 +403,10 @@ def run_tool(store: CalendarStore, name: str, args: dict) -> tuple[dict, str | N
         if name == "delete_event":
             e = store.delete_event(a["id"])
             return {"ok": True, "deleted": fmt_event(e)}, f"📅 일정 삭제: {fmt_event(e)}"
+        if name == "skip_occurrence":
+            e = store.skip_occurrence(a["id"], a["date"])
+            return ({"ok": True, "skipped": fmt_event(e)},
+                    f"📅 반복 일정에서 하루 빼기: {fmt_date(e['date'])} {e['title']} (다른 날은 그대로)")
         if name == "find_events":
             s = _check_date(a.get("start_date"), "start_date")
             e = _check_date(a.get("end_date"), "end_date")

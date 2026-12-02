@@ -170,6 +170,10 @@ QPushButton#send:hover {{ background: {p['accent_hover']}; }}
 QPushButton#stop {{ background: {p['danger']}; border: none; border-radius: 17px; }}
 QPushButton#chip {{ background: {p['chip_bg']}; color: {p['chip_text']}; border: 1px solid {p['chip_border']}; border-radius: 12px; padding: 4px 10px; }}
 QPushButton#chip:hover {{ background: {p['danger_soft']}; color: {p['danger_text']}; border-color: {p['danger_soft']}; }}
+QFrame#clipBar {{ background: {p['accent_soft']}; border: 1px solid {p['border']}; border-radius: 12px; }}
+QLabel#clipLabel {{ color: {p['text']}; background: transparent; font-size: {s - 1}px; }}
+QPushButton#clipBtn {{ background: {p['surface']}; color: {p['accent']}; border: 1px solid {p['border']}; border-radius: 11px; padding: 3px 10px; font-size: {s - 1}px; }}
+QPushButton#clipBtn:hover {{ background: {p['accent']}; color: white; border-color: {p['accent']}; }}
 
 QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px; }}
 QScrollBar::handle:vertical {{ background: {p['scroll']}; border-radius: 4px; min-height: 30px; }}
@@ -296,7 +300,7 @@ def refresh_icons():
 
 
 # ---------------------------------------------------------------- 마크다운 → HTML
-_ACTION_RE = re.compile(r"^> ?((?:📅|✅|⚠|🌐).*)$", re.M)
+_ACTION_RE = re.compile(r"^> ?((?:📅|✅|⚠|🌐|⏰).*)$", re.M)
 _LINK_MD_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
 
 

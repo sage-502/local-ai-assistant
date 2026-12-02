@@ -38,7 +38,10 @@ DEFAULT_SETTINGS = {
     "theme_font": "Malgun Gothic",
     "theme_font_size": 14,
     "close_to_tray": False,      # 창을 닫아도 트레이에서 계속 실행 (반복 알림용)
-    "routine_conv_id": None,     # '🔔 반복 알림' 대화 번호
+    "routine_conv_id": None,
+    "event_alert_minutes": 10,
+    "global_hotkey": "Ctrl+Shift+Space",  # 어디서든 비서 부르기 (비우면 끔)
+    "clipboard_bar": True,       # 복사한 글이 있으면 요약·번역 버튼 보여주기   # 일정 시작 N분 전 알림 카드 (0이면 끔)     # '🔔 반복 알림' 대화 번호
     "ui_mode": "full",  # full | mini — 마지막에 쓴 모드로 다시 연다
     "mini_geometry": None,
     "mini_collapsed": False,

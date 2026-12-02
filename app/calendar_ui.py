@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QTableView,
     QCheckBox,
+    QComboBox,
     QDateEdit,
     QDialog,
     QDialogButtonBox,
@@ -207,15 +208,37 @@ class EventDialog(QDialog):
         self.has_time.toggled.connect(self._sync)
         self.has_end.toggled.connect(self._sync)
         self.note = QLineEdit(e.get("note", ""))
+        self.repeat = QComboBox()
+        for k, label in cal.REPEATS.items():
+            self.repeat.addItem(label, k)
+        self.repeat.setCurrentIndex(list(cal.REPEATS).index(e.get("repeat") or ""))
+        self.has_until = QCheckBox("끝나는 날")
+        self.until = QDateEdit(_qdate(e["repeat_until"]) if e.get("repeat_until") else _qdate(e["date"]).addMonths(3))
+        self.until.setCalendarPopup(True)
+        self.until.setDisplayFormat("yyyy-MM-dd (ddd)")
+        self.has_until.setChecked(bool(e.get("repeat_until")))
+        self.repeat.currentIndexChanged.connect(self._sync)
+        self.has_until.toggled.connect(self._sync)
+        row3 = QHBoxLayout()
+        row3.addWidget(self.repeat)
+        row3.addWidget(self.has_until)
+        row3.addWidget(self.until)
+        row3.addStretch(1)
         row1, row2 = QHBoxLayout(), QHBoxLayout()
         row1.addWidget(self.has_time); row1.addWidget(self.time); row1.addStretch(1)
         row2.addWidget(self.has_end); row2.addWidget(self.end_time); row2.addStretch(1)
         form.addRow("제목", self.title)
-        form.addRow("날짜", self.date)
+        form.addRow("시작 날짜" if e.get("repeat") else "날짜", self.date)
         form.addRow("시작", row1)
         form.addRow("끝", row2)
         form.addRow("메모", self.note)
+        form.addRow("반복", row3)
+        if e.get("repeat"):
+            hint = QLabel("반복 일정은 고치면 반복 전체가 바뀌어요.", objectName="panelSub")
+            form.addRow("", hint)
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Save).setText("저장")
+        buttons.button(QDialogButtonBox.Cancel).setText("취소")
         buttons.accepted.connect(self._accept)
         buttons.rejected.connect(self.reject)
         form.addRow(buttons)
@@ -225,6 +248,9 @@ class EventDialog(QDialog):
         self.time.setEnabled(self.has_time.isChecked())
         self.has_end.setEnabled(self.has_time.isChecked())
         self.end_time.setEnabled(self.has_time.isChecked() and self.has_end.isChecked())
+        repeating = bool(self.repeat.currentData())
+        self.has_until.setEnabled(repeating)
+        self.until.setEnabled(repeating and self.has_until.isChecked())
 
     def _accept(self):
         if not self.title.text().strip():
@@ -240,6 +266,8 @@ class EventDialog(QDialog):
             "time": self.time.time().toString("HH:mm") if timed else "",
             "end_time": self.end_time.time().toString("HH:mm") if timed and self.has_end.isChecked() else "",
             "note": self.note.text().strip(),
+            "repeat": self.repeat.currentData(),
+            "repeat_until": _iso(self.until.date()) if self.repeat.currentData() and self.has_until.isChecked() else "",
         }
 
 
@@ -347,10 +375,15 @@ class CalendarDialog(QDialog):
         row2 = QHBoxLayout()
         self.ev_note = QLineEdit()
         self.ev_note.setPlaceholderText("메모 (선택)")
+        self.ev_repeat = QComboBox()
+        for k, label in cal.REPEATS.items():
+            self.ev_repeat.addItem(label, k)
+        self.ev_repeat.setToolTip("반복 일정 (예: 매주 수업, 매월 카드값)")
         add = QPushButton("추가", objectName="addBtn")
         add.clicked.connect(self.add_event)
         self.ev_title.returnPressed.connect(self.add_event)
         self.ev_note.returnPressed.connect(self.add_event)
+        row2.addWidget(self.ev_repeat)
         row2.addWidget(self.ev_note, 1)
         row2.addWidget(add)
         v.addLayout(row1)
@@ -365,7 +398,8 @@ class CalendarDialog(QDialog):
         self.event_list.clear()
         for e in self.store.events_between(_iso(d), _iso(d)):
             when = (e["time"] + (f"~{e['end_time']}" if e.get("end_time") else "")) if e.get("time") else "하루 종일"
-            it = QListWidgetItem(f"{when}   {e['title']}" + (f"\n          {e['note']}" if e.get("note") else ""))
+            rep = f"   🔁 {cal.repeat_label(e)}" if e.get("repeat") else ""
+            it = QListWidgetItem(f"{when}   {e['title']}{rep}" + (f"\n          {e['note']}" if e.get("note") else ""))
             it.setData(Qt.UserRole, e["id"])
             self.event_list.addItem(it)
         if not self.event_list.count():
@@ -381,9 +415,11 @@ class CalendarDialog(QDialog):
             return
         time_ = self.ev_time.time().toString("HH:mm") if self.ev_has_time.isChecked() else None
         if self._try(lambda: self.store.add_event(title, _iso(self.calendar.selectedDate()), time_,
-                                                  note=self.ev_note.text().strip())):
+                                                  note=self.ev_note.text().strip(),
+                                                  repeat=self.ev_repeat.currentData())):
             self.ev_title.clear()
             self.ev_note.clear()
+            self.ev_repeat.setCurrentIndex(0)
             self.ev_title.setFocus()
 
     def edit_event(self):
@@ -394,13 +430,27 @@ class CalendarDialog(QDialog):
         if dlg.exec():
             v = dlg.values()
             self._try(lambda: self.store.update_event(eid, **v))
-            self.calendar.setSelectedDate(_qdate(v["date"]))
+            if not v["repeat"]:
+                self.calendar.setSelectedDate(_qdate(v["date"]))
 
     def delete_event(self):
         eid = self._selected_id(self.event_list)
         if eid is None:
             return
         e = self.store.get_event(eid)
+        if e.get("repeat"):
+            day = _iso(self.calendar.selectedDate())
+            box = QMessageBox(QMessageBox.Question, "반복 일정 삭제",
+                              f"'{e['title']}'은(는) 반복 일정이에요 ({cal.repeat_label(e)}).", parent=self)
+            only = box.addButton("이 날만 삭제", QMessageBox.AcceptRole)
+            all_ = box.addButton("반복 전체 삭제", QMessageBox.DestructiveRole)
+            box.addButton("취소", QMessageBox.RejectRole)
+            box.exec()
+            if box.clickedButton() is only:
+                self._try(lambda: self.store.skip_occurrence(eid, day))
+            elif box.clickedButton() is all_:
+                self._try(lambda: self.store.delete_event(eid))
+            return
         if QMessageBox.question(self, "일정 삭제", f"'{e['title']}' 일정을 삭제할까요?") == QMessageBox.Yes:
             self._try(lambda: self.store.delete_event(eid))
 
