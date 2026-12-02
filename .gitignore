@@ -1,0 +1,27 @@
+# Python 가상환경과 캐시
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# 앱 데이터 (원래는 %APPDATA%에 저장되지만 혹시 폴더 안에 생겼을 때를 대비)
+*.db
+*.db-journal
+*.sqlite3
+
+# 실행 파일로 묶을 때 생기는 폴더
+build/
+dist/
+*.spec
+
+# 편집기·OS가 만드는 파일
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# 로컬 설정 (개인 설정이 들어갈 수 있음)
+.claude/settings.local.json
+.env
+*.log
